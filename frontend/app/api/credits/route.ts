@@ -1,8 +1,25 @@
+/**
+ * API Credits & Rate-Limit Health Route (`GET /api/credits`)
+ *
+ * Control Flow Map
+ * ----------------
+ * GET /api/credits
+ *   Step 1: Run all 3 provider checks in parallel via `safeProvider` (fault-isolated):
+ *           - ElevenLabs (`getElevenLabsCredits`): subscription character quota
+ *           - Deepgram   (`getDeepgramCredits`):   resolve project -> fetch balance -> score status
+ *           - Groq       (`getGroqLimits`):        fetch models -> parse rate-limit headers -> score status
+ *   Step 2: Map each provider to a `ProviderCredit` status ('ok' | 'low' | 'critical' | 'unavailable')
+ *   Step 3: Return JSON `{ providers, checkedAt }` with `Cache-Control: no-store, max-age=0`
+ *           (The UI in `credits-health.tsx` derives the overall status pill from `providers`.)
+ */
+
 import { NextResponse } from 'next/server';
 import type { CreditStatus, ProviderCredit } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
+
+// ── Provider Response Types ──────────────────────────────────────────────────
 
 type ElevenLabsSubscription = {
   character_count?: number;
@@ -17,6 +34,23 @@ type DeepgramProjectsResponse = {
 type DeepgramBalancesResponse = {
   balances?: Array<{ amount?: number | string; units?: string }>;
 };
+
+type DeepgramProjectResult =
+  | { ok: true; projectId: string; projectName?: string }
+  | { ok: false; credit: ProviderCredit };
+
+type DeepgramBalanceResult =
+  | { ok: true; remaining: number; unit: string }
+  | { ok: false; credit: ProviderCredit };
+
+type RateLimitBucket = {
+  remaining: number | null;
+  limit: number | null;
+  percent: number | null;
+  summary: string | null;
+};
+
+// ── Shared Status & Error Helpers ────────────────────────────────────────────
 
 function statusFromPercent(percent: number): CreditStatus {
   if (percent <= 10) return 'critical';
@@ -40,6 +74,16 @@ function unavailable(
     detail,
   };
 }
+
+function formatResetDate(unixSeconds?: number | null): string | null {
+  if (!unixSeconds) return null;
+  return new Date(unixSeconds * 1000).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+// ── Provider 1: ElevenLabs ───────────────────────────────────────────────────
 
 async function getElevenLabsCredits(): Promise<ProviderCredit> {
   const apiKey = process.env.ELEVENLABS_API_KEY;
@@ -66,12 +110,7 @@ async function getElevenLabsCredits(): Promise<ProviderCredit> {
 
   const remaining = Math.max(limit - used, 0);
   const percentRemaining = (remaining / limit) * 100;
-  const resetDate = data.next_character_count_reset_unix
-    ? new Date(data.next_character_count_reset_unix * 1000).toLocaleDateString('en-US', {
-        month: 'short',
-        day: 'numeric',
-      })
-    : null;
+  const resetDate = formatResetDate(data.next_character_count_reset_unix);
 
   return {
     provider: 'ElevenLabs',
@@ -85,43 +124,50 @@ async function getElevenLabsCredits(): Promise<ProviderCredit> {
   };
 }
 
-async function getDeepgramCredits(): Promise<ProviderCredit> {
-  const apiKey = process.env.DEEPGRAM_API_KEY;
-  if (!apiKey) {
-    return unavailable('Deepgram', 'Speech balance', 'DEEPGRAM_API_KEY is not configured.');
+// ── Provider 2: Deepgram ─────────────────────────────────────────────────────
+
+async function resolveDeepgramProject(apiKey: string): Promise<DeepgramProjectResult> {
+  const configuredProjectId = process.env.DEEPGRAM_PROJECT_ID;
+  if (configuredProjectId) {
+    return { ok: true, projectId: configuredProjectId };
   }
 
-  let projectId = process.env.DEEPGRAM_PROJECT_ID;
-  let projectName: string | undefined;
+  const projectsResponse = await fetch('https://api.deepgram.com/v1/projects', {
+    headers: { Authorization: `Token ${apiKey}` },
+    cache: 'no-store',
+  });
 
-  if (!projectId) {
-    const projectsResponse = await fetch('https://api.deepgram.com/v1/projects', {
-      headers: { Authorization: `Token ${apiKey}` },
-      cache: 'no-store',
-    });
-
-    if (projectsResponse.status === 403) {
-      return unavailable(
+  if (projectsResponse.status === 403) {
+    return {
+      ok: false,
+      credit: unavailable(
         'Deepgram',
         'Speech balance',
         'This API key is not permitted to list project billing data (HTTP 403). Transcription can still work normally.',
-      );
-    }
-
-    if (!projectsResponse.ok) {
-      throw new Error(`Deepgram projects returned ${projectsResponse.status}`);
-    }
-
-    const projects = (await projectsResponse.json()) as DeepgramProjectsResponse;
-    const project = projects.projects?.[0];
-    projectId = project?.project_id;
-    projectName = project?.name;
+      ),
+    };
   }
 
-  if (!projectId) {
-    return unavailable('Deepgram', 'Speech balance', 'No Deepgram project was available.');
+  if (!projectsResponse.ok) {
+    throw new Error(`Deepgram projects returned ${projectsResponse.status}`);
   }
 
+  const projects = (await projectsResponse.json()) as DeepgramProjectsResponse;
+  const project = projects.projects?.[0];
+  if (!project?.project_id) {
+    return {
+      ok: false,
+      credit: unavailable('Deepgram', 'Speech balance', 'No Deepgram project was available.'),
+    };
+  }
+
+  return { ok: true, projectId: project.project_id, projectName: project.name };
+}
+
+async function fetchDeepgramBalance(
+  apiKey: string,
+  projectId: string,
+): Promise<DeepgramBalanceResult> {
   const balanceResponse = await fetch(
     `https://api.deepgram.com/v1/projects/${encodeURIComponent(projectId)}/balances`,
     {
@@ -131,11 +177,14 @@ async function getDeepgramCredits(): Promise<ProviderCredit> {
   );
 
   if (balanceResponse.status === 403) {
-    return unavailable(
-      'Deepgram',
-      'Speech balance',
-      'This API key can use speech services but is not permitted to read project billing (HTTP 403). Use an account/key with billing access or check the Deepgram console.',
-    );
+    return {
+      ok: false,
+      credit: unavailable(
+        'Deepgram',
+        'Speech balance',
+        'This API key can use speech services but is not permitted to read project billing (HTTP 403). Use an account/key with billing access or check the Deepgram console.',
+      ),
+    };
   }
 
   if (!balanceResponse.ok) {
@@ -145,35 +194,88 @@ async function getDeepgramCredits(): Promise<ProviderCredit> {
   const data = (await balanceResponse.json()) as DeepgramBalancesResponse;
   const balances = data.balances ?? [];
   const primaryUnit = balances.find((balance) => balance.units)?.units ?? 'credits';
-  const remaining = balances
-    .filter((balance) => (balance.units ?? primaryUnit) === primaryUnit)
-    .reduce((sum, balance) => sum + Number(balance.amount ?? 0), 0);
+  const matchingBalances = balances.filter(
+    (balance) => (balance.units ?? primaryUnit) === primaryUnit,
+  );
+  const remaining = matchingBalances.reduce(
+    (sum, balance) => sum + Number(balance.amount ?? 0),
+    0,
+  );
 
   if (!Number.isFinite(remaining)) {
-    return unavailable('Deepgram', 'Speech balance', 'The project balance was not available.');
+    return {
+      ok: false,
+      credit: unavailable('Deepgram', 'Speech balance', 'The project balance was not available.'),
+    };
   }
 
+  return { ok: true, remaining, unit: primaryUnit };
+}
+
+function statusFromBalance(remaining: number): CreditStatus {
   const lowThreshold = Number(process.env.DEEPGRAM_LOW_BALANCE ?? 5);
   const criticalThreshold = Number(process.env.DEEPGRAM_CRITICAL_BALANCE ?? 1);
-  const status: CreditStatus =
-    remaining <= criticalThreshold ? 'critical' : remaining <= lowThreshold ? 'low' : 'ok';
+
+  if (remaining <= criticalThreshold) return 'critical';
+  if (remaining <= lowThreshold) return 'low';
+  return 'ok';
+}
+
+async function getDeepgramCredits(): Promise<ProviderCredit> {
+  const apiKey = process.env.DEEPGRAM_API_KEY;
+  if (!apiKey) {
+    return unavailable('Deepgram', 'Speech balance', 'DEEPGRAM_API_KEY is not configured.');
+  }
+
+  const project = await resolveDeepgramProject(apiKey);
+  if (!project.ok) return project.credit;
+
+  const balance = await fetchDeepgramBalance(apiKey, project.projectId);
+  if (!balance.ok) return balance.credit;
 
   return {
     provider: 'Deepgram',
     label: 'Speech balance',
-    status,
-    remaining,
+    status: statusFromBalance(balance.remaining),
+    remaining: balance.remaining,
     limit: null,
-    unit: primaryUnit,
+    unit: balance.unit,
     percentRemaining: null,
-    detail: projectName,
+    detail: project.projectName,
   };
 }
+
+// ── Provider 3: Groq ─────────────────────────────────────────────────────────
 
 function parseHeaderNumber(value: string | null): number | null {
   if (value === null) return null;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function readRateLimitBucket(
+  headers: Headers,
+  remainingHeader: string,
+  limitHeader: string,
+  unitLabel: string,
+): RateLimitBucket {
+  const remaining = parseHeaderNumber(headers.get(remainingHeader));
+  const limit = parseHeaderNumber(headers.get(limitHeader));
+
+  let percent: number | null = null;
+  if (remaining !== null && limit) {
+    const computed = (remaining / limit) * 100;
+    if (Number.isFinite(computed)) {
+      percent = computed;
+    }
+  }
+
+  let summary: string | null = null;
+  if (remaining !== null && limit !== null) {
+    summary = `${Math.round(remaining).toLocaleString()} ${unitLabel} left`;
+  }
+
+  return { remaining, limit, percent, summary };
 }
 
 async function getGroqLimits(): Promise<ProviderCredit> {
@@ -191,15 +293,22 @@ async function getGroqLimits(): Promise<ProviderCredit> {
     throw new Error(`Groq returned ${response.status}`);
   }
 
-  const requestsRemaining = parseHeaderNumber(response.headers.get('x-ratelimit-remaining-requests'));
-  const requestsLimit = parseHeaderNumber(response.headers.get('x-ratelimit-limit-requests'));
-  const tokensRemaining = parseHeaderNumber(response.headers.get('x-ratelimit-remaining-tokens'));
-  const tokensLimit = parseHeaderNumber(response.headers.get('x-ratelimit-limit-tokens'));
+  const requests = readRateLimitBucket(
+    response.headers,
+    'x-ratelimit-remaining-requests',
+    'x-ratelimit-limit-requests',
+    'daily requests',
+  );
+  const tokens = readRateLimitBucket(
+    response.headers,
+    'x-ratelimit-remaining-tokens',
+    'x-ratelimit-limit-tokens',
+    'tokens/min',
+  );
 
-  const percentages = [
-    requestsRemaining !== null && requestsLimit ? (requestsRemaining / requestsLimit) * 100 : null,
-    tokensRemaining !== null && tokensLimit ? (tokensRemaining / tokensLimit) * 100 : null,
-  ].filter((value): value is number => value !== null && Number.isFinite(value));
+  const percentages: number[] = [];
+  if (requests.percent !== null) percentages.push(requests.percent);
+  if (tokens.percent !== null) percentages.push(tokens.percent);
 
   if (percentages.length === 0) {
     return unavailable(
@@ -210,26 +319,21 @@ async function getGroqLimits(): Promise<ProviderCredit> {
   }
 
   const percentRemaining = Math.min(...percentages);
-  const requestCopy =
-    requestsRemaining !== null && requestsLimit !== null
-      ? `${Math.round(requestsRemaining).toLocaleString()} daily requests left`
-      : null;
-  const tokenCopy =
-    tokensRemaining !== null && tokensLimit !== null
-      ? `${Math.round(tokensRemaining).toLocaleString()} tokens/min left`
-      : null;
+  const detail = [requests.summary, tokens.summary].filter(Boolean).join(' · ');
 
   return {
     provider: 'Groq',
     label: 'Rate-limit headroom',
     status: statusFromPercent(percentRemaining),
-    remaining: requestsRemaining ?? tokensRemaining,
-    limit: requestsLimit ?? tokensLimit,
-    unit: requestsRemaining !== null ? 'daily requests' : 'tokens/min',
+    remaining: requests.remaining ?? tokens.remaining,
+    limit: requests.limit ?? tokens.limit,
+    unit: requests.remaining !== null ? 'daily requests' : 'tokens/min',
     percentRemaining,
-    detail: [requestCopy, tokenCopy].filter(Boolean).join(' · '),
+    detail,
   };
 }
+
+// ── Route Handler (Fault-Isolated Parallel Execution) ────────────────────────
 
 async function safeProvider(
   provider: ProviderCredit['provider'],

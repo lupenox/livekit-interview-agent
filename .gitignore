@@ -19,6 +19,14 @@ yarn-error.log*
 **/.env
 **/.env.local
 
+# SQLite databases & runtime interview artifacts
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+stage-data.json
+
 # IDEs & OS files
 .vscode/*
 !.vscode/settings.json

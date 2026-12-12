@@ -1,3 +1,13 @@
+/**
+ * Shared TypeScript Types for MockMate Frontend & API Routes
+ *
+ * Mirrors the Pydantic v2 models in `models.py` and SQLite tables in
+ * `migrations/001_initial_schema.sql` verbatim so Python and Next.js
+ * interoperate cleanly over SQLite and JSON.
+ */
+
+// ── API Credits Health Types ─────────────────────────────────────────────────
+
 export type CreditStatus = 'ok' | 'low' | 'critical' | 'unavailable';
 
 export type ProviderCredit = {
@@ -16,9 +26,198 @@ export type CreditsResponse = {
   checkedAt: string;
 };
 
+// ── LiveKit Session & Token Types ────────────────────────────────────────────
+
 export type ConnectionDetails = {
   serverUrl: string;
   participantToken: string;
+  token: string;
   roomName: string;
   participantName: string;
+  runId: string | null;
+};
+
+// ── Core Interview Enums (Exact Match with `models.py`) ──────────────────────
+
+export type InterviewRound =
+  | 'round_1_intro'
+  | 'round_2_technical'
+  | 'round_3_system_design'
+  | 'round_4_behavioral';
+
+export type InterviewStage =
+  | 'self_introduction'
+  | 'past_experience'
+  | 'ml_fundamentals'
+  | 'ai_system_design'
+  | 'behavioral_deep_dive'
+  | 'scoring_feedback'
+  | 'completed';
+
+export type Difficulty = 'easy' | 'medium' | 'hard' | 'grill_me';
+
+export type ExperienceLevel =
+  | 'intern'
+  | 'new_grad'
+  | 'entry_level'
+  | 'junior'
+  | 'mid_level'
+  | 'senior';
+
+export type RunStatus = 'in_progress' | 'completed' | 'abandoned';
+
+// ── Interview Plan & Blueprint Models (Exact Match with `models.py`) ─────────
+
+export type StageBlueprint = {
+  stage: InterviewStage;
+  title: string;
+  duration_seconds: number;
+  focus_topics: string[];
+  sample_questions: string[];
+  evaluation_criteria: string[];
+};
+
+export type RoundBlueprint = {
+  round_type: InterviewRound;
+  title: string;
+  rationale: string;
+  stages: StageBlueprint[];
+};
+
+export type InterviewPlan = {
+  id: string;
+  cache_key: string;
+  role: string;
+  experience_level: ExperienceLevel;
+  experience_summary: string;
+  company: string | null;
+  difficulty: Difficulty;
+  recommended_rounds: number;
+  market_requirements: string[];
+  rounds: RoundBlueprint[];
+  resume_highlights: string[];
+  resume_questions: string[];
+  sources: string[];
+  created_at: string;
+  expires_at: string;
+};
+
+export type InterviewScorecard = {
+  overall_score: number;
+  readiness_score: number;
+  strengths: string[];
+  areas_to_improve: string[];
+  next_steps: string[];
+};
+
+export type InterviewRunRecord = {
+  id: string;
+  plan_id: string;
+  difficulty: Difficulty;
+  status: RunStatus;
+  overall_score: number | null;
+  readiness_score: number | null;
+  scorecard: InterviewScorecard | null;
+  transcript_summary: string;
+  started_at: string;
+  completed_at: string | null;
+};
+
+export type InterviewPlanSummary = {
+  id: string;
+  cacheKey: string;
+  role: string;
+  experienceLevel: ExperienceLevel;
+  experienceSummary: string;
+  company: string | null;
+  difficulty: Difficulty;
+  recommendedRounds: number;
+  sources: string[];
+  createdAt: string;
+  expiresAt: string;
+  hasResume: boolean;
+  runCount: number;
+  completedCount: number;
+  bestOverallScore: number | null;
+  bestReadinessScore: number | null;
+  latestScore: number | null;
+  plan: InterviewPlan;
+};
+
+export type ResearchPlanResponse = {
+  plan: InterviewPlan;
+  cached: boolean;
+  stageDataPath: string;
+};
+
+// ── UI Display Metadata Helpers ──────────────────────────────────────────────
+
+export const DIFFICULTY_LEVELS: readonly Difficulty[] = [
+  'easy',
+  'medium',
+  'hard',
+  'grill_me',
+] as const;
+
+export const DIFFICULTY_META: Record<
+  Difficulty,
+  { label: string; shortLabel: string; description: string; tone: 'easy' | 'medium' | 'hard' | 'grill' }
+> = {
+  easy: {
+    label: 'Easy',
+    shortLabel: 'Warm-up',
+    description:
+      'Supportive, encouraging pacing with core fundamentals and gentle hints if you get stuck.',
+    tone: 'easy',
+  },
+  medium: {
+    label: 'Medium',
+    shortLabel: 'Industry Bar',
+    description:
+      'Realistic industry interview standard with constructive follow-ups on trade-offs and examples.',
+    tone: 'medium',
+  },
+  hard: {
+    label: 'Hard',
+    shortLabel: 'High Bar',
+    description:
+      'Minimal hand-holding — probes edge cases, failure modes, scalability, and unstated assumptions.',
+    tone: 'hard',
+  },
+  grill_me: {
+    label: 'Grill Me',
+    shortLabel: 'Stress Test',
+    description:
+      'Intense bar-raiser drill that pushes back on hand-waving and demands concrete numbers and depth.',
+    tone: 'grill',
+  },
+};
+
+export const EXPERIENCE_LEVELS: ReadonlyArray<{
+  value: ExperienceLevel;
+  label: string;
+  hint: string;
+}> = [
+  { value: 'intern', label: 'Intern', hint: '0 yrs / Student' },
+  { value: 'new_grad', label: 'New Grad', hint: 'Recent graduate' },
+  { value: 'entry_level', label: 'Entry Level', hint: '0–1 yrs' },
+  { value: 'junior', label: 'Junior', hint: '1–2 yrs' },
+  { value: 'mid_level', label: 'Mid Level', hint: '3–5 yrs' },
+  { value: 'senior', label: 'Senior', hint: '5+ yrs' },
+];
+
+export const EXPERIENCE_LEVEL_LABELS: Record<ExperienceLevel, string> = {
+  intern: 'Intern',
+  new_grad: 'New Grad',
+  entry_level: 'Entry Level',
+  junior: 'Junior',
+  mid_level: 'Mid Level',
+  senior: 'Senior',
+};
+
+export const ROUND_TYPE_LABELS: Record<InterviewRound, string> = {
+  round_1_intro: 'Intro & Background',
+  round_2_technical: 'Technical Deep Dive',
+  round_3_system_design: 'System Design',
+  round_4_behavioral: 'Behavioral',
 };

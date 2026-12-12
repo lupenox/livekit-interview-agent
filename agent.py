@@ -5,12 +5,26 @@ LiveKit Multi-Agent Voice Mock Interview Worker
 Control Flow Map
 ----------------
 Startup (`entrypoint`):
-  Step 1: Load & validate API keys (Groq, Deepgram, ElevenLabs)
-  Step 2: Connect to room & read optional `targetRole` metadata
-  Step 3: Build voice session (Silero VAD -> Deepgram STT -> Groq LLM -> ElevenLabs TTS)
-  Step 4: Start Stage 1 (`SelfIntroductionAgent`)
+  Step 1: Resolve `LLM_PROVIDER` (`groq` or `grok`) & validate required API keys
+  Step 2: Connect to room & read compact JWT metadata (`planId`, `runId`, `difficulty`,
+          `targetRole`, `experienceLevel`, `totalRounds`, `company`)
+          - If `planId` is present: load saved `InterviewPlan` from SQLite (`db.py`)
+            with optional `totalRounds` trim & `difficulty` override
+          - If `planId` is absent: keep classic Round 1 context unchanged
+  Step 3: Build voice session (Silero VAD -> Deepgram STT -> Groq/Grok LLM -> ElevenLabs TTS)
+  Step 4: Start initial agent:
+          - Dynamic plan mode: `DynamicInterviewStageAgent` at `(round_index=0, stage_index=0)`
+          - Classic mode: `SelfIntroductionAgent`
 
-Stage Lifecycle (each stage ends via LLM tool call OR safety timeout — never both):
+Dynamic Multi-Round Lifecycle (`DynamicInterviewStageAgent`):
+  Round r / Stage s (timer = `stage_bp.duration_seconds`)
+      --[`advance_stage` tool OR timeout watcher]-->
+  Next stage in round -> First stage of next round (up to `max_rounds`) ->
+  `_finalize_and_score_interview`:
+      grade transcript via active LLM provider -> persist `InterviewScorecard` via
+      `db.complete_run(...)` when `run_id` is set -> speak 2-sentence wrap-up -> Completed
+
+Classic Lifecycle (when no `planId` is provided):
   Stage 1: SelfIntroductionAgent (60s)
       --[move_to_past_experience OR 60s timeout]-->
   Stage 2: PastExperienceAgent (90s)
@@ -25,9 +39,10 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 from dotenv import load_dotenv
+import json_repair
 from livekit.agents import (
     Agent,
     AgentSession,
@@ -41,25 +56,70 @@ from livekit.agents import (
     function_tool,
 )
 from livekit.plugins import deepgram, elevenlabs, openai, silero
+from openai import AsyncOpenAI
+
+import db
+from models import (
+    DIFFICULTY_MODIFIERS,
+    INTERVIEW_ROUNDS,
+    LLM_PROVIDER_ALIASES,
+    Difficulty,
+    ExperienceLevel,
+    InterviewPlan,
+    InterviewRound,
+    InterviewScorecard,
+    InterviewStage,
+    LLMProvider,
+    RoundBlueprint,
+    StageBlueprint,
+)
 
 load_dotenv()
 logger = logging.getLogger("mock-interview")
 logging.basicConfig(level=logging.INFO)
 
 
-# ── Constants ────────────────────────────────────────────────────────────────
+# ── Provider Registry & Constants ────────────────────────────────────────────
 
-STAGE_SELF_INTRO = "self_introduction"
-STAGE_PAST_EXPERIENCE = "past_experience"
-STAGE_COMPLETED = "completed"
+GROK_VOICE_BEHAVIOR_NOTE = (
+    "VOICE STYLE FOR GROK: "
+    "Speak in plain, natural conversational prose—1 to 3 concise sentences per turn. "
+    "Never use markdown, bullet points, asterisks, emojis, or stage directions. "
+    "Stay calm, sharp, and focused on interviewing; keep any dry wit subtle and brief, with no tangents or rambling. "
+    "Once a stage goal is met, invoke the stage-transition tool promptly and never mention tool names aloud."
+)
+
+
+@dataclass(frozen=True)
+class LLMProviderConfig:
+    base_url: str
+    default_model: str
+    api_key_envs: tuple[str, ...]
+    model_envs: tuple[str, ...] = ()
+    voice_note: str = ""
+
+
+LLM_PROVIDERS: dict[LLMProvider, LLMProviderConfig] = {
+    LLMProvider.GROQ: LLMProviderConfig(
+        base_url="https://api.groq.com/openai/v1",
+        default_model="llama-3.3-70b-versatile",
+        api_key_envs=("GROQ_API_KEY",),
+        model_envs=("GROQ_MODEL",),
+    ),
+    LLMProvider.GROK: LLMProviderConfig(
+        base_url="https://api.x.ai/v1",
+        default_model="grok-4.7",
+        api_key_envs=("XAI_API_KEY", "GROK_API_KEY"),
+        model_envs=("GROK_MODEL", "XAI_MODEL"),
+        voice_note=GROK_VOICE_BEHAVIOR_NOTE,
+    ),
+}
 
 INTRO_TIMEOUT = 60
 PAST_TIMEOUT = 90
 
 DEEPGRAM_MODEL = "nova-3"
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-ELEVENLABS_MODEL = "eleven_turbo_v2_5"
+ELEVENLABS_MODEL = "eleven_v4"
 
 ENDPOINTING_MIN_DELAY = 2.0
 ENDPOINTING_MAX_DELAY = 6.0
@@ -71,10 +131,61 @@ MIN_INTERRUPTION_DURATION = 1.0
 
 def _require_env(name: str) -> str:
     """Return a required API key or raise a clear startup error."""
-    value = os.getenv(name)
+    value = (os.getenv(name) or "").strip()
     if not value:
         raise RuntimeError(f"Missing {name}. Add it to .env before starting the agent.")
     return value
+
+
+def _require_any_env(names: tuple[str, ...]) -> str:
+    """Return the first non-empty env var in `names`, or raise a clear startup error."""
+    if len(names) == 1:
+        return _require_env(names[0])
+    for name in names:
+        value = (os.getenv(name) or "").strip()
+        if value:
+            return value
+    primary, *aliases = names
+    alias_note = f" (or {' / '.join(aliases)})" if aliases else ""
+    raise RuntimeError(
+        f"Missing {primary}{alias_note}. Add it to .env before starting the agent."
+    )
+
+
+def _resolve_llm_provider() -> LLMProvider:
+    """Return the active LLM provider (`groq` or `grok`), defaulting to `groq`."""
+    raw = (os.getenv("LLM_PROVIDER") or "").strip().lower()
+    if not raw:
+        return LLMProvider.GROQ
+    if raw in LLM_PROVIDER_ALIASES:
+        return LLM_PROVIDER_ALIASES[raw]
+    try:
+        return LLMProvider(raw)
+    except ValueError:
+        supported = ", ".join(LLMProvider)
+        raise RuntimeError(
+            f"Unsupported LLM_PROVIDER '{raw}'. Supported providers: {supported}."
+        ) from None
+
+
+def _get_provider_config(provider: LLMProvider | str) -> LLMProviderConfig:
+    """Return the registry entry for `provider`, failing fast if unknown."""
+    config = LLM_PROVIDERS.get(provider)  # type: ignore[arg-type]
+    if config is None:
+        supported = ", ".join(LLMProvider)
+        raise RuntimeError(
+            f"Unsupported LLM_PROVIDER '{provider}'. Supported providers: {supported}."
+        )
+    return config
+
+
+def _resolve_llm_model(provider: LLMProvider | str) -> str:
+    """Resolve the active model name for `provider` from env overrides or registry default."""
+    config = _get_provider_config(provider)
+    return next(
+        (val for env in config.model_envs if (val := (os.getenv(env) or "").strip())),
+        config.default_model,
+    )
 
 
 async def _call_maybe_async(obj: object, method_name: str, *args):
@@ -88,35 +199,160 @@ async def _call_maybe_async(obj: object, method_name: str, *args):
     return result
 
 
-def _extract_role_from_metadata_str(raw: object) -> Optional[str]:
-    """Parse an optional `targetRole` string from a JSON metadata blob."""
+def _parse_metadata_dict(raw: object) -> dict[str, Any]:
+    """Decode a JSON object metadata string, returning `{}` when missing or invalid."""
     if not isinstance(raw, str) or not raw.strip():
-        return None
+        return {}
     try:
         parsed = json.loads(raw)
     except (ValueError, TypeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _clean_optional_str(value: object) -> Optional[str]:
+    if not isinstance(value, str):
         return None
-    if not isinstance(parsed, dict):
+    return value.strip() or None
+
+
+def _parse_positive_int(value: object) -> Optional[int]:
+    if isinstance(value, bool):
         return None
-    role = parsed.get("targetRole")
-    if not isinstance(role, str):
-        return None
-    return role.strip() or None
+    if isinstance(value, int):
+        return value if value >= 1 else None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned.isdigit():
+            parsed = int(cleaned)
+            return parsed if parsed >= 1 else None
+    return None
+
+
+def _extract_session_config(room: object, participant: object = None) -> dict[str, Any]:
+    """Read compact JWT metadata across priority order: participant -> remote_participants -> room.
+
+    Recognized keys: `planId`, `runId`, `difficulty`, `targetRole`,
+    `experienceLevel`, `totalRounds`, `company`.
+    """
+    remote_map = getattr(room, "remote_participants", None)
+    remotes = remote_map.values() if isinstance(remote_map, dict) else ()
+    config: dict[str, Any] = {}
+
+    str_fields = (
+        ("planId", ("planId", "plan_id")),
+        ("runId", ("runId", "run_id")),
+        ("targetRole", ("targetRole", "target_role")),
+        ("company", ("company",)),
+    )
+
+    for source in (participant, *remotes, room):
+        parsed = _parse_metadata_dict(getattr(source, "metadata", None))
+        if not parsed:
+            continue
+
+        for canonical_key, aliases in str_fields:
+            if canonical_key in config:
+                continue
+            for alias in aliases:
+                value = _clean_optional_str(parsed.get(alias))
+                if value:
+                    config[canonical_key] = value
+                    break
+
+        if "difficulty" not in config:
+            raw_diff = _clean_optional_str(parsed.get("difficulty"))
+            if raw_diff:
+                try:
+                    config["difficulty"] = Difficulty(raw_diff.lower())
+                except ValueError:
+                    pass
+
+        if "experienceLevel" not in config:
+            for alias in ("experienceLevel", "experience_level"):
+                raw_level = _clean_optional_str(parsed.get(alias))
+                if raw_level:
+                    try:
+                        config["experienceLevel"] = ExperienceLevel(raw_level.lower())
+                        break
+                    except ValueError:
+                        pass
+
+        if "totalRounds" not in config:
+            for alias in ("totalRounds", "total_rounds"):
+                parsed_rounds = _parse_positive_int(parsed.get(alias))
+                if parsed_rounds is not None:
+                    config["totalRounds"] = parsed_rounds
+                    break
+
+    return config
 
 
 def _extract_target_role(room: object, participant: object = None) -> Optional[str]:
     """Look up `targetRole` in priority order: joined participant -> remote participants -> room."""
-    remote_map = getattr(room, "remote_participants", None)
-    remotes = remote_map.values() if isinstance(remote_map, dict) else ()
-
-    for source in (participant, *remotes, room):
-        role = _extract_role_from_metadata_str(getattr(source, "metadata", None))
-        if role:
-            return role
-    return None
+    return _extract_session_config(room, participant=participant).get("targetRole")
 
 
-# ── Context ──────────────────────────────────────────────────────────────────
+def _active_rounds(interview_ctx: "InterviewContext") -> list[RoundBlueprint]:
+    """Return playable rounds from `interview_ctx.plan`, trimmed to `max_rounds` when set."""
+    if interview_ctx.plan is None:
+        return []
+    playable = [round_bp for round_bp in interview_ctx.plan.rounds if round_bp.stages]
+    if interview_ctx.max_rounds is not None and interview_ctx.max_rounds > 0:
+        return playable[: interview_ctx.max_rounds]
+    return playable
+
+
+def _load_plan_from_db(plan_id: str) -> Optional[InterviewPlan]:
+    """Hydrate a saved `InterviewPlan` from SQLite by ID, returning `None` if unavailable."""
+    conn = None
+    try:
+        conn = db.connect()
+        db.migrate(conn)
+        return db.get_plan(conn, plan_id)
+    except Exception as exc:
+        logger.warning("Could not load interview plan '%s' from SQLite: %s", plan_id, exc)
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _persist_completed_run(
+    run_id: str,
+    scorecard: InterviewScorecard,
+    transcript_summary: str,
+    transcript: list[dict[str, str]],
+) -> None:
+    """Save the completed scorecard and transcript to SQLite `interview_runs`."""
+    conn = None
+    try:
+        conn = db.connect()
+        db.migrate(conn)
+        updated = db.complete_run(
+            conn,
+            run_id,
+            scorecard,
+            transcript_summary=transcript_summary,
+            transcript=transcript,
+        )
+        if updated is None:
+            logger.warning("Interview run '%s' was not found in SQLite during completion.", run_id)
+        else:
+            logger.info(
+                "Persisted scorecard for run '%s' (overall=%s, readiness=%s).",
+                run_id,
+                scorecard.overall_score,
+                scorecard.readiness_score,
+            )
+    except Exception as exc:
+        logger.warning("Failed to persist completed run '%s' to SQLite: %s", run_id, exc)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+# ── Context & Post-Interview Scoring ─────────────────────────────────────────
 
 
 @dataclass
@@ -124,10 +360,26 @@ class InterviewContext:
     """Shared interview state passed across stages."""
 
     stage_start_time: float = field(default_factory=time.time)
-    current_stage: Optional[str] = None
+    current_stage: Optional[InterviewStage] = None
     target_role: Optional[str] = None
     room: Optional[object] = field(default=None, repr=False)
     timeout_task: Optional[asyncio.Task] = field(default=None, repr=False)
+    llm_provider: LLMProvider = LLMProvider.GROQ
+    difficulty: Difficulty = Difficulty.MEDIUM
+    experience_level: ExperienceLevel = ExperienceLevel.ENTRY_LEVEL
+    total_rounds: int = 1
+    current_round: int = 1
+    round_scores: list[InterviewScorecard] = field(default_factory=list)
+    # Dynamic multi-round plan & run state
+    plan: Optional[InterviewPlan] = None
+    plan_id: Optional[str] = None
+    run_id: Optional[str] = None
+    company: Optional[str] = None
+    round_index: int = 0
+    stage_index: int = 0
+    max_rounds: Optional[int] = None
+    transcript: list[dict[str, str]] = field(default_factory=list)
+    api_keys: dict[str, str] = field(default_factory=dict, repr=False)
 
     def cancel_timeout(self) -> None:
         """Cancel any active stage timeout task so stale timers never fire after handoff."""
@@ -136,10 +388,280 @@ class InterviewContext:
         if task is not None and hasattr(task, "done") and not task.done():
             task.cancel()
 
-    def transition_to(self, stage: str) -> None:
+    def transition_to(self, stage: InterviewStage) -> None:
         """Atomically cancel the active stage timer and record the new stage."""
         self.cancel_timeout()
         self.current_stage = stage
+
+
+def build_placeholder_scorecard(interview_ctx: InterviewContext) -> InterviewScorecard:
+    """Deterministic fallback scorecard when LLM grading is skipped or unavailable."""
+    role_label = interview_ctx.target_role or "AI Engineering"
+    return InterviewScorecard(
+        overall_score=0,
+        readiness_score=0,
+        strengths=[],
+        areas_to_improve=[],
+        next_steps=[
+            f"Enable Phase 3 rubric scoring for {role_label} "
+            f"({interview_ctx.experience_level}, {interview_ctx.difficulty})."
+        ],
+    )
+
+
+def _resolve_grading_api_key(
+    interview_ctx: InterviewContext,
+    api_keys: Optional[dict[str, str]] = None,
+) -> Optional[str]:
+    """Find the LLM API key from explicit `api_keys`, `interview_ctx.api_keys`, or env."""
+    for source in (api_keys, interview_ctx.api_keys):
+        if isinstance(source, dict):
+            key = _clean_optional_str(source.get("llm"))
+            if key:
+                return key
+    config = _get_provider_config(interview_ctx.llm_provider)
+    for env_name in config.api_key_envs:
+        val = (os.getenv(env_name) or "").strip()
+        if val:
+            return val
+    return None
+
+
+def _format_transcript_summary(transcript: list[dict[str, str]]) -> str:
+    """Render concise plain-text summary lines from recorded stage notes."""
+    lines: list[str] = []
+    for entry in transcript:
+        round_label = entry.get("round_index", "?")
+        stage_title = entry.get("stage_title") or entry.get("stage") or "Stage"
+        summary = (entry.get("summary") or "").strip()
+        if summary:
+            lines.append(f"Round {round_label} — {stage_title}: {summary}")
+    return "\n".join(lines)
+
+
+def _collect_session_dialogue(session: Optional[object]) -> list[dict[str, str]]:
+    """Safely extract recent spoken turns from `session.history.items` when present."""
+    history = getattr(session, "history", None)
+    items = getattr(history, "items", None)
+    if not isinstance(items, (list, tuple)):
+        return []
+
+    turns: list[dict[str, str]] = []
+    for item in items[-30:]:
+        role = getattr(item, "role", None)
+        if role not in ("user", "assistant"):
+            continue
+        text_content = getattr(item, "text_content", None)
+        if callable(text_content):
+            text_content = text_content()
+        if not isinstance(text_content, str):
+            raw_content = getattr(item, "content", None)
+            if isinstance(raw_content, str):
+                text_content = raw_content
+            elif isinstance(raw_content, list):
+                text_content = " ".join(part for part in raw_content if isinstance(part, str))
+        cleaned = (text_content or "").strip() if isinstance(text_content, str) else ""
+        if cleaned:
+            turns.append({"role": role, "text": cleaned[:500]})
+    return turns
+
+
+def _build_grading_messages(
+    interview_ctx: InterviewContext,
+    dialogue_turns: Optional[list[dict[str, str]]] = None,
+) -> list[dict[str, str]]:
+    """Build system and user messages requesting a strict JSON `InterviewScorecard`."""
+    role = interview_ctx.target_role or (
+        interview_ctx.plan.role if interview_ctx.plan else "Software / AI Engineer"
+    )
+    company = interview_ctx.company or (
+        interview_ctx.plan.company if interview_ctx.plan else None
+    )
+    system_prompt = (
+        "You are an objective, calibrated technical interview evaluator. "
+        "Grade the candidate's mock interview performance against the target role, "
+        "experience level, difficulty bar, and stage evaluation criteria. "
+        "Respond with ONLY a single JSON object containing exactly these keys:\n"
+        '{\n'
+        '  "overall_score": <integer 0-100>,\n'
+        '  "readiness_score": <integer 0-100>,\n'
+        '  "strengths": [<2 to 4 concise concrete strengths>],\n'
+        '  "areas_to_improve": [<2 to 4 concrete technical or communication gaps>],\n'
+        '  "next_steps": [<2 to 4 actionable next study or practice steps>]\n'
+        '}'
+    )
+
+    user_sections = [
+        f"Target Role: {role}",
+        f"Company: {company or 'General industry'}",
+        f"Experience Level: {interview_ctx.experience_level}",
+        f"Difficulty Bar: {interview_ctx.difficulty}",
+    ]
+
+    if interview_ctx.plan is not None:
+        if interview_ctx.plan.market_requirements:
+            user_sections.append(
+                "Market Requirements:\n- "
+                + "\n- ".join(interview_ctx.plan.market_requirements[:6])
+            )
+        criteria_lines: list[str] = []
+        for idx, round_bp in enumerate(_active_rounds(interview_ctx), start=1):
+            for stage_bp in round_bp.stages:
+                if stage_bp.evaluation_criteria:
+                    criteria_lines.append(
+                        f"Round {idx} ({stage_bp.title}): "
+                        + "; ".join(stage_bp.evaluation_criteria)
+                    )
+        if criteria_lines:
+            user_sections.append("Stage Evaluation Criteria:\n- " + "\n- ".join(criteria_lines))
+
+    stage_notes = _format_transcript_summary(interview_ctx.transcript)
+    user_sections.append(f"Stage Notes & Candidate Summaries:\n{stage_notes}")
+
+    if dialogue_turns:
+        formatted_dialogue = "\n".join(
+            f"{turn['role']}: {turn['text']}" for turn in dialogue_turns
+        )
+        user_sections.append(f"Recent Spoken Dialogue:\n{formatted_dialogue}")
+
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": "\n\n".join(user_sections)},
+    ]
+
+
+def _clamp_score(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("Boolean is not a valid score")
+    return max(0, min(100, int(round(float(value)))))
+
+
+def _clean_str_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [cleaned for item in value if isinstance(item, str) and (cleaned := item.strip())]
+
+
+def _parse_scorecard_response(raw_text: str) -> InterviewScorecard:
+    """Parse & validate an LLM JSON response into `InterviewScorecard` (with `json_repair`)."""
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        raise ValueError("Empty grading response")
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError:
+        parsed = json_repair.loads(cleaned)
+
+    if not isinstance(parsed, dict):
+        raise ValueError("Grading response is not a JSON object")
+
+    return InterviewScorecard.model_validate(
+        {
+            "overall_score": _clamp_score(parsed.get("overall_score", 0)),
+            "readiness_score": _clamp_score(parsed.get("readiness_score", 0)),
+            "strengths": _clean_str_list(parsed.get("strengths")),
+            "areas_to_improve": _clean_str_list(parsed.get("areas_to_improve")),
+            "next_steps": _clean_str_list(parsed.get("next_steps")),
+        }
+    )
+
+
+async def _grade_interview_transcript(
+    interview_ctx: InterviewContext,
+    api_keys: Optional[dict[str, str]] = None,
+    *,
+    dialogue_turns: Optional[list[dict[str, str]]] = None,
+    client: Optional[AsyncOpenAI] = None,
+) -> InterviewScorecard:
+    """Grade the interview transcript via the active LLM provider, with deterministic fallback."""
+    if not interview_ctx.transcript:
+        return build_placeholder_scorecard(interview_ctx)
+
+    llm_key = _resolve_grading_api_key(interview_ctx, api_keys)
+    if client is None and not llm_key:
+        logger.warning("No LLM API key available for scorecard grading; using fallback.")
+        return build_placeholder_scorecard(interview_ctx)
+
+    provider_cfg = _get_provider_config(interview_ctx.llm_provider)
+    model = _resolve_llm_model(interview_ctx.llm_provider)
+    messages = _build_grading_messages(interview_ctx, dialogue_turns=dialogue_turns)
+
+    owns_client = client is None
+    api_client = client or AsyncOpenAI(api_key=llm_key, base_url=provider_cfg.base_url)
+    try:
+        response = await api_client.chat.completions.create(
+            model=model,
+            messages=messages,
+            response_format={"type": "json_object"},
+            temperature=0.2,
+        )
+        choices = getattr(response, "choices", None) or []
+        raw_content = getattr(getattr(choices[0], "message", None), "content", "") if choices else ""
+        return _parse_scorecard_response(raw_content)
+    except Exception as exc:
+        logger.warning("Scorecard grading failed; using fallback scorecard: %s", exc)
+        return build_placeholder_scorecard(interview_ctx)
+    finally:
+        if owns_client and hasattr(api_client, "close"):
+            close_result = api_client.close()
+            if inspect.isawaitable(close_result):
+                await close_result
+
+
+def _format_wrap_up_speech(scorecard: InterviewScorecard) -> str:
+    """Format a concise 2-sentence voice wrap-up referencing the scorecard highlight."""
+    if scorecard.strengths and scorecard.overall_score > 0:
+        highlight = scorecard.strengths[0].rstrip(".")
+        return (
+            f"That wraps up our mock interview, and one standout highlight was {highlight}. "
+            "Your written scorecard with detailed feedback and next steps is ready in the app."
+        )
+    if scorecard.overall_score > 0:
+        return (
+            f"That wraps up our mock interview, and you earned an overall score of "
+            f"{scorecard.overall_score} out of 100. "
+            "Check your written scorecard in the app for your full breakdown and next steps."
+        )
+    return (
+        "That wraps up our mock interview, and thank you for working through each stage with me. "
+        "You can review your written scorecard and next steps in the app now."
+    )
+
+
+async def _finalize_and_score_interview(
+    interview_ctx: InterviewContext,
+    session: Optional[object] = None,
+) -> InterviewScorecard:
+    """Grade the completed interview, persist run results to SQLite, and speak a brief wrap-up."""
+    if interview_ctx.current_stage in (
+        InterviewStage.SCORING_FEEDBACK,
+        InterviewStage.COMPLETED,
+    ):
+        if interview_ctx.round_scores:
+            return interview_ctx.round_scores[-1]
+
+    interview_ctx.transition_to(InterviewStage.SCORING_FEEDBACK)
+    dialogue_turns = _collect_session_dialogue(session)
+    scorecard = await _grade_interview_transcript(
+        interview_ctx,
+        interview_ctx.api_keys,
+        dialogue_turns=dialogue_turns,
+    )
+    interview_ctx.round_scores.append(scorecard)
+
+    transcript_summary = _format_transcript_summary(interview_ctx.transcript)
+    if interview_ctx.run_id:
+        _persist_completed_run(
+            run_id=interview_ctx.run_id,
+            scorecard=scorecard,
+            transcript_summary=transcript_summary,
+            transcript=interview_ctx.transcript,
+        )
+
+    interview_ctx.transition_to(InterviewStage.COMPLETED)
+    if session is not None:
+        await _call_maybe_async(session, "say", _format_wrap_up_speech(scorecard))
+    return scorecard
 
 
 # ── Base Stage ───────────────────────────────────────────────────────────────
@@ -148,7 +670,7 @@ class InterviewContext:
 class BaseInterviewStageAgent(Agent):
     """Shared stage plumbing: role-aware instructions, stage entry, and guarded safety timers."""
 
-    STAGE_NAME: str = ""
+    STAGE_NAME: InterviewStage
     BASE_INSTRUCTIONS: str = ""
 
     def __init__(self, ctx: InterviewContext):
@@ -156,9 +678,13 @@ class BaseInterviewStageAgent(Agent):
         super().__init__(instructions=self._build_instructions())
 
     def _build_instructions(self) -> str:
+        parts = [self.BASE_INSTRUCTIONS]
         if self.ctx.target_role:
-            return f"{self.BASE_INSTRUCTIONS} The candidate is interviewing for a {self.ctx.target_role} role."
-        return self.BASE_INSTRUCTIONS
+            parts.append(f"The candidate is interviewing for a {self.ctx.target_role} role.")
+        voice_note = _get_provider_config(self.ctx.llm_provider).voice_note
+        if voice_note:
+            parts.append(voice_note)
+        return " ".join(parts)
 
     async def _sync_target_role_from_room(self) -> None:
         """Populate `target_role` from room metadata if it wasn't known at startup."""
@@ -170,8 +696,10 @@ class BaseInterviewStageAgent(Agent):
 
         self.ctx.target_role = discovered_role
         new_instructions = self._build_instructions()
-        self.instructions = new_instructions
-        await _call_maybe_async(self, "update_instructions", new_instructions)
+        if callable(getattr(self, "update_instructions", None)):
+            await _call_maybe_async(self, "update_instructions", new_instructions)
+        else:
+            self.instructions = new_instructions
 
     async def _enter_stage(self, stage_label: str, timeout_seconds: int) -> None:
         """Common stage entry: log banner, refresh role metadata, and start the safety timer."""
@@ -204,11 +732,244 @@ class BaseInterviewStageAgent(Agent):
         raise NotImplementedError
 
 
-# ── Stage 1: Self-Introduction ───────────────────────────────────────────────
+# ── Dynamic Multi-Round Stage Runner ─────────────────────────────────────────
+
+
+class DynamicInterviewStageAgent(BaseInterviewStageAgent):
+    """Executes one researched `StageBlueprint` inside a multi-round `InterviewPlan`."""
+
+    def __init__(
+        self,
+        ctx: InterviewContext,
+        *,
+        round_index: Optional[int] = None,
+        stage_index: Optional[int] = None,
+    ):
+        if ctx.plan is None:
+            raise ValueError("DynamicInterviewStageAgent requires `ctx.plan` to be loaded.")
+        active_rounds = _active_rounds(ctx)
+        if not active_rounds:
+            raise ValueError("InterviewPlan contains no playable rounds with stages.")
+
+        resolved_round = ctx.round_index if round_index is None else round_index
+        resolved_stage = ctx.stage_index if stage_index is None else stage_index
+        if not (0 <= resolved_round < len(active_rounds)):
+            raise IndexError(
+                f"round_index {resolved_round} out of bounds for {len(active_rounds)} active round(s)."
+            )
+        round_bp = active_rounds[resolved_round]
+        if not (0 <= resolved_stage < len(round_bp.stages)):
+            raise IndexError(
+                f"stage_index {resolved_stage} out of bounds for round {resolved_round} "
+                f"({len(round_bp.stages)} stage(s))."
+            )
+
+        self.round_index = resolved_round
+        self.stage_index = resolved_stage
+        self.round_bp: RoundBlueprint = round_bp
+        self.stage_bp: StageBlueprint = round_bp.stages[resolved_stage]
+        self.STAGE_NAME = self.stage_bp.stage
+
+        ctx.round_index = resolved_round
+        ctx.stage_index = resolved_stage
+        ctx.current_round = resolved_round + 1
+        ctx.total_rounds = len(active_rounds)
+
+        super().__init__(ctx)
+
+    def _build_instructions(self) -> str:
+        assert self.ctx.plan is not None
+        plan = self.ctx.plan
+        active_rounds = _active_rounds(self.ctx)
+        role = self.ctx.target_role or plan.role
+        company = self.ctx.company or plan.company
+        level_label = str(self.ctx.experience_level).replace("_", " ")
+
+        try:
+            difficulty_enum = Difficulty(self.ctx.difficulty)
+        except ValueError:
+            difficulty_enum = Difficulty.MEDIUM
+        difficulty_note = DIFFICULTY_MODIFIERS[difficulty_enum]
+
+        role_clause = f"{role} at {company}" if company else role
+        parts = [
+            f"You are an expert AI voice interviewer conducting a live mock interview for a {role_clause} role "
+            f"(candidate experience level: {level_label}).",
+            f"CURRENT POSITION: Round {self.round_index + 1} of {len(active_rounds)} ({self.round_bp.title}) — "
+            f"Stage {self.stage_index + 1} of {len(self.round_bp.stages)}: {self.stage_bp.title}.",
+        ]
+        if self.round_bp.rationale:
+            parts.append(f"Round focus: {self.round_bp.rationale}")
+
+        parts.append(difficulty_note)
+
+        if self.stage_bp.focus_topics:
+            parts.append("Focus topics: " + "; ".join(self.stage_bp.focus_topics) + ".")
+        if self.stage_bp.sample_questions:
+            parts.append(
+                "Sample questions to draw from: " + " | ".join(self.stage_bp.sample_questions) + "."
+            )
+        if self.stage_bp.evaluation_criteria:
+            parts.append(
+                "Evaluation criteria: " + "; ".join(self.stage_bp.evaluation_criteria) + "."
+            )
+        if plan.resume_highlights:
+            parts.append(
+                "Candidate resume highlights (weave naturally when relevant): "
+                + "; ".join(plan.resume_highlights)
+                + "."
+            )
+        if plan.resume_questions:
+            parts.append(
+                "Resume-grounded follow-up questions (use when relevant to this stage): "
+                + " | ".join(plan.resume_questions)
+                + "."
+            )
+
+        parts.append(
+            "Ask one concise question at a time, listen patiently for complete answers, and never interrupt "
+            "while the candidate is thinking. Once you have enough signal for this stage or the candidate "
+            "is ready to move on, invoke the advance_stage tool with a concise candidate_summary capturing "
+            "strengths and gaps. Never mention tool names aloud."
+        )
+
+        voice_note = _get_provider_config(self.ctx.llm_provider).voice_note
+        if voice_note:
+            parts.append(voice_note)
+
+        return " ".join(parts)
+
+    def _is_timer_still_valid(self, expected_start_time: float, timeout: int) -> bool:
+        if (self.ctx.round_index, self.ctx.stage_index) != (self.round_index, self.stage_index):
+            return False
+        return super()._is_timer_still_valid(expected_start_time, timeout)
+
+    def _next_position(self) -> Optional[tuple[int, int]]:
+        """Return `(next_round_index, next_stage_index)` or `None` when the interview ends."""
+        active_rounds = _active_rounds(self.ctx)
+        if self.stage_index + 1 < len(self.round_bp.stages):
+            return self.round_index, self.stage_index + 1
+        if self.round_index + 1 < len(active_rounds):
+            return self.round_index + 1, 0
+        return None
+
+    def _record_stage_note(self, candidate_summary: str, ended_by: str) -> None:
+        summary = (candidate_summary or "").strip() or (
+            "Stage time limit reached." if ended_by == "timeout" else "Stage completed."
+        )
+        self.ctx.transcript.append(
+            {
+                "round_index": str(self.round_index + 1),
+                "round_title": self.round_bp.title,
+                "round_type": str(self.round_bp.round_type),
+                "stage_index": str(self.stage_index + 1),
+                "stage": str(self.stage_bp.stage),
+                "stage_title": self.stage_bp.title,
+                "ended_by": ended_by,
+                "summary": summary,
+            }
+        )
+
+    def _build_entry_greeting(self) -> str:
+        assert self.ctx.plan is not None
+        active_rounds = _active_rounds(self.ctx)
+        role = self.ctx.target_role or self.ctx.plan.role
+        company = self.ctx.company or self.ctx.plan.company
+        company_phrase = f" at {company}" if company else ""
+        first_q = self.stage_bp.sample_questions[0] if self.stage_bp.sample_questions else ""
+        prompt = f" {first_q}" if first_q else " Whenever you're ready, let's dive in."
+
+        if self.round_index == 0 and self.stage_index == 0:
+            if self.stage_bp.stage == InterviewStage.SELF_INTRO:
+                return (
+                    f"Hello! Welcome to your mock interview for the {role} role{company_phrase}. "
+                    f"We'll begin Round 1 with {self.stage_bp.title}. "
+                    "Could you start by introducing yourself and sharing a quick overview of your background?"
+                )
+            return (
+                f"Hello! Welcome to your mock interview for the {role} role{company_phrase}. "
+                f"We're starting Round 1, {self.stage_bp.title}.{prompt}"
+            )
+
+        if self.stage_index == 0:
+            return (
+                f"Welcome to Round {self.round_index + 1} of {len(active_rounds)}, "
+                f"{self.round_bp.title}, focusing on {self.stage_bp.title}.{prompt}"
+            )
+
+        return f"Now let's focus on {self.stage_bp.title}.{prompt}"
+
+    async def on_enter(self):
+        active_rounds = _active_rounds(self.ctx)
+        stage_label = (
+            f"ROUND {self.round_index + 1}/{len(active_rounds)} ({self.round_bp.title}) — "
+            f"STAGE {self.stage_index + 1}/{len(self.round_bp.stages)}: "
+            f"{self.stage_bp.title} [{self.stage_bp.stage}]"
+        )
+        await self._enter_stage(stage_label, self.stage_bp.duration_seconds)
+        await _call_maybe_async(self.session, "say", self._build_entry_greeting())
+
+    def _advance_context_to(self, next_round_idx: int, next_stage_idx: int) -> "DynamicInterviewStageAgent":
+        active_rounds = _active_rounds(self.ctx)
+        next_stage_bp = active_rounds[next_round_idx].stages[next_stage_idx]
+        self.ctx.round_index = next_round_idx
+        self.ctx.stage_index = next_stage_idx
+        self.ctx.current_round = next_round_idx + 1
+        self.ctx.transition_to(next_stage_bp.stage)
+        return DynamicInterviewStageAgent(
+            self.ctx,
+            round_index=next_round_idx,
+            stage_index=next_stage_idx,
+        )
+
+    @function_tool
+    async def advance_stage(
+        self,
+        context: RunContext[InterviewContext],
+        candidate_summary: str = "",
+    ):
+        """Advance to the next interview stage or round, or conclude and grade the interview."""
+        self._record_stage_note(candidate_summary, ended_by="tool")
+        next_pos = self._next_position()
+        if next_pos is None:
+            await _finalize_and_score_interview(self.ctx, getattr(self, "session", None))
+            return None
+
+        next_round_idx, next_stage_idx = next_pos
+        next_agent = self._advance_context_to(next_round_idx, next_stage_idx)
+        return (
+            next_agent,
+            f"Transitioning to Round {next_round_idx + 1}, {next_agent.stage_bp.title}.",
+        )
+
+    async def _on_stage_timeout(self):
+        logger.warning(
+            "Time-based fallback triggered for Round %d Stage %d (%s)",
+            self.round_index + 1,
+            self.stage_index + 1,
+            self.stage_bp.title,
+        )
+        self._record_stage_note("", ended_by="timeout")
+        next_pos = self._next_position()
+        if next_pos is None:
+            await _finalize_and_score_interview(self.ctx, getattr(self, "session", None))
+            return
+
+        next_round_idx, next_stage_idx = next_pos
+        next_agent = self._advance_context_to(next_round_idx, next_stage_idx)
+        await _call_maybe_async(
+            self.session,
+            "say",
+            "To keep us on schedule, let's wrap up this section and move forward.",
+        )
+        await _call_maybe_async(self.session, "update_agent", next_agent)
+
+
+# ── Classic Stage 1: Self-Introduction ───────────────────────────────────────
 
 
 class SelfIntroductionAgent(BaseInterviewStageAgent):
-    STAGE_NAME = STAGE_SELF_INTRO
+    STAGE_NAME = InterviewStage.SELF_INTRO
     BASE_INSTRUCTIONS = (
         "You are a professional and friendly AI mock interviewer. "
         "CURRENT STAGE: SELF-INTRODUCTION. "
@@ -228,7 +989,7 @@ class SelfIntroductionAgent(BaseInterviewStageAgent):
 
     @function_tool
     async def move_to_past_experience(self, context: RunContext[InterviewContext]):
-        self.ctx.transition_to(STAGE_PAST_EXPERIENCE)
+        self.ctx.transition_to(InterviewStage.PAST_EXPERIENCE)
         next_agent = PastExperienceAgent(self.ctx)
         return next_agent, "Thank you. Now let's talk about a past project or role you're proud of."
 
@@ -238,11 +999,11 @@ class SelfIntroductionAgent(BaseInterviewStageAgent):
         await _call_maybe_async(self.session, "update_agent", PastExperienceAgent(self.ctx))
 
 
-# ── Stage 2: Past Experience ─────────────────────────────────────────────────
+# ── Classic Stage 2: Past Experience ─────────────────────────────────────────
 
 
 class PastExperienceAgent(BaseInterviewStageAgent):
-    STAGE_NAME = STAGE_PAST_EXPERIENCE
+    STAGE_NAME = InterviewStage.PAST_EXPERIENCE
     BASE_INSTRUCTIONS = (
         "You are in the PAST EXPERIENCE stage. "
         "Have a natural conversation about one of the candidate's past projects or roles. "
@@ -256,13 +1017,13 @@ class PastExperienceAgent(BaseInterviewStageAgent):
 
     @function_tool
     async def conclude_interview(self, context: RunContext[InterviewContext]):
-        self.ctx.transition_to(STAGE_COMPLETED)
+        self.ctx.transition_to(InterviewStage.COMPLETED)
         await self.session.say(
             "Thank you for your time. You shared some great examples. Good luck with your interviews!"
         )
 
     async def _on_stage_timeout(self):
-        self.ctx.current_stage = STAGE_COMPLETED
+        self.ctx.current_stage = InterviewStage.COMPLETED
         await self.session.say(
             "We've had a good discussion. Thank you for sharing your experience. "
             "That wraps up our mock interview. You did well."
@@ -273,38 +1034,141 @@ class PastExperienceAgent(BaseInterviewStageAgent):
 
 
 async def entrypoint(ctx: JobContext):
-    # Step 1: Validate API keys before doing any network or provider setup.
-    api_keys = _load_api_keys()
+    # Step 1: Resolve LLM provider and validate API keys before network or provider setup.
+    llm_provider = _resolve_llm_provider()
+    api_keys = _load_api_keys(llm_provider)
 
-    # Step 2: Connect to the room and read the optional target role from metadata.
-    target_role = await _connect_and_find_role(ctx)
-    interview_ctx = InterviewContext(target_role=target_role, room=ctx.room)
+    # Step 2: Connect to the room, read compact metadata, and hydrate any saved plan from SQLite.
+    session_config = await _connect_and_read_config(ctx)
+    interview_ctx = _build_interview_context(
+        session_config=session_config,
+        room=ctx.room,
+        llm_provider=llm_provider,
+        api_keys=api_keys,
+    )
 
     # Step 3: Build the voice pipeline session.
     session = _build_session(interview_ctx, api_keys)
 
-    # Step 4: Hand off to Stage 1 (Self-Introduction).
-    await session.start(agent=SelfIntroductionAgent(interview_ctx), room=ctx.room)
+    # Step 4: Hand off to the dynamic researched plan runner or classic Stage 1 flow.
+    initial_agent = _create_initial_agent(interview_ctx)
+    await session.start(agent=initial_agent, room=ctx.room)
 
 
-def _load_api_keys() -> dict[str, str]:
+def _load_api_keys(provider: LLMProvider = LLMProvider.GROQ) -> dict[str, str]:
     """Step 1: Fail fast if any required provider API key is missing."""
+    config = _get_provider_config(provider)
     return {
-        "groq": _require_env("GROQ_API_KEY"),
+        "llm": _require_any_env(config.api_key_envs),
         "deepgram": _require_env("DEEPGRAM_API_KEY"),
         "elevenlabs": _require_env("ELEVENLABS_API_KEY"),
     }
 
 
-async def _connect_and_find_role(ctx: JobContext) -> Optional[str]:
-    """Step 2: Join the room, wait for the candidate, and read `targetRole` metadata."""
+async def _connect_and_read_config(ctx: JobContext) -> dict[str, Any]:
+    """Step 2: Join the room, wait for the candidate, and parse compact session metadata."""
     await _call_maybe_async(ctx, "connect")
     participant = await _call_maybe_async(ctx, "wait_for_participant")
-    return _extract_target_role(ctx.room, participant=participant)
+    return _extract_session_config(ctx.room, participant=participant)
+
+
+async def _connect_and_find_role(ctx: JobContext) -> Optional[str]:
+    """Backwards-compatible wrapper returning only `targetRole` after connecting."""
+    return (await _connect_and_read_config(ctx)).get("targetRole")
+
+
+def _build_interview_context(
+    *,
+    session_config: dict[str, Any],
+    room: object,
+    llm_provider: LLMProvider,
+    api_keys: dict[str, str],
+) -> InterviewContext:
+    """Hydrate `InterviewContext` from compact metadata and optional SQLite `InterviewPlan`."""
+    plan_id = session_config.get("planId")
+    run_id = session_config.get("runId")
+    plan = _load_plan_from_db(plan_id) if plan_id else None
+
+    if plan is not None:
+        playable_rounds = [round_bp for round_bp in plan.rounds if round_bp.stages]
+        if playable_rounds:
+            requested_rounds = session_config.get("totalRounds")
+            if requested_rounds is not None:
+                effective_rounds = max(1, min(requested_rounds, len(playable_rounds)))
+            else:
+                effective_rounds = max(1, min(plan.recommended_rounds, len(playable_rounds)))
+
+            return InterviewContext(
+                target_role=session_config.get("targetRole") or plan.role,
+                room=room,
+                llm_provider=llm_provider,
+                difficulty=session_config.get("difficulty") or plan.difficulty,
+                experience_level=session_config.get("experienceLevel") or plan.experience_level,
+                total_rounds=effective_rounds,
+                current_round=1,
+                plan=plan,
+                plan_id=plan.id,
+                run_id=run_id,
+                company=session_config.get("company") or plan.company,
+                round_index=0,
+                stage_index=0,
+                max_rounds=effective_rounds,
+                api_keys=dict(api_keys),
+            )
+        logger.warning(
+            "Loaded plan '%s' has no playable stages; falling back to classic intro flow.",
+            plan_id,
+        )
+    elif plan_id:
+        logger.warning(
+            "Interview plan '%s' not found in SQLite; falling back to classic intro flow.",
+            plan_id,
+        )
+
+    return InterviewContext(
+        target_role=session_config.get("targetRole"),
+        room=room,
+        llm_provider=llm_provider,
+        difficulty=session_config.get("difficulty") or Difficulty.MEDIUM,
+        experience_level=session_config.get("experienceLevel") or ExperienceLevel.ENTRY_LEVEL,
+        total_rounds=session_config.get("totalRounds") or 1,
+        current_round=1,
+        plan_id=plan_id,
+        run_id=run_id,
+        company=session_config.get("company"),
+        api_keys=dict(api_keys),
+    )
+
+
+def _create_initial_agent(interview_ctx: InterviewContext) -> BaseInterviewStageAgent:
+    """Return `DynamicInterviewStageAgent` when a playable plan is hydrated, else classic Stage 1."""
+    if interview_ctx.plan is not None and _active_rounds(interview_ctx):
+        return DynamicInterviewStageAgent(interview_ctx, round_index=0, stage_index=0)
+    return SelfIntroductionAgent(interview_ctx)
+
+
+def _build_llm(provider: LLMProvider, api_keys: dict[str, str]) -> openai.LLM:
+    """Build the OpenAI-compatible LLM client for the selected provider."""
+    config = _get_provider_config(provider)
+    model = _resolve_llm_model(provider)
+    return openai.LLM(
+        model=model,
+        base_url=config.base_url,
+        api_key=api_keys["llm"],
+    )
 
 
 def _build_session(interview_ctx: InterviewContext, api_keys: dict[str, str]) -> AgentSession:
     """Step 3: Wire the VAD -> STT -> LLM -> TTS pipeline with patient turn handling."""
+    voice_id = (os.getenv("ELEVENLABS_VOICE_ID") or "").strip()
+    tts_model = (os.getenv("ELEVENLABS_MODEL") or "").strip() or ELEVENLABS_MODEL
+    tts_kwargs: dict[str, str] = {
+        "model": tts_model,
+        "api_key": api_keys["elevenlabs"],
+    }
+    if voice_id:
+        tts_kwargs["voice_id"] = voice_id
+
     return AgentSession(
         userdata=interview_ctx,
         vad=silero.VAD.load(),
@@ -313,15 +1177,8 @@ def _build_session(interview_ctx: InterviewContext, api_keys: dict[str, str]) ->
             language="en-US",
             api_key=api_keys["deepgram"],
         ),
-        llm=openai.LLM(
-            model=GROQ_MODEL,
-            base_url=GROQ_BASE_URL,
-            api_key=api_keys["groq"],
-        ),
-        tts=elevenlabs.TTS(
-            model=ELEVENLABS_MODEL,
-            api_key=api_keys["elevenlabs"],
-        ),
+        llm=_build_llm(interview_ctx.llm_provider, api_keys),
+        tts=elevenlabs.TTS(**tts_kwargs),
         turn_handling=TurnHandlingOptions(
             endpointing=EndpointingOptions(
                 mode="fixed",

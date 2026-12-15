@@ -1,13 +1,16 @@
-# LiveKit AI Mock Interview Agent
+# MockMate: AI Engineering Interview Simulator
 
-A real-time voice mock interview agent built with **LiveKit Agents**, **Silero VAD**, **Deepgram Nova-3 STT**, **Groq-hosted Llama 3.3 70B**, **ElevenLabs Turbo v2.5 TTS**, and a **Next.js web frontend**.
+MockMate runs real-time voice mock interviews for AI engineering roles. Pick a target role, experience level, and difficulty, then practice through multiple rounds in your browser. The interviewer asks spoken follow-ups, and you get a scorecard at the end. Past scorecards are saved so you can compare your practice sessions over time.
 
-The agent conducts a structured two-stage behavioral/technical interview:
+## How it works
 
-1. **Self Introduction** (`SelfIntroductionAgent`)
-2. **Past Experience / Project Discussion** (`PastExperienceAgent`)
+- **Plan the interview.** Preview a tailored set of rounds before you start. You can optionally include a target company and résumé for more context.
+- **Practice out loud.** A LiveKit voice agent conducts the interview. It advances when a stage is complete, with timeouts to keep the session moving.
+- **Review your results.** The app generates a scorecard after the interview and saves it to your interview history.
 
-A candidate joins a LiveKit WebRTC room (via the browser UI or local terminal console), speaks naturally, and converses with the AI interviewer in real time.
+The app uses a Next.js frontend, a Python worker built with LiveKit Agents, and SQLite for interview plans and results.
+
+The original two-stage interview is still available as a fallback. See the [roadmap](ROADMAP.md) for details on the multi-round flow.
 
 ---
 

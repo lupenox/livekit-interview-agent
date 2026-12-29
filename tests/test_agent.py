@@ -1505,6 +1505,83 @@ class DynamicInterviewRunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(saved_run.scorecard.overall_score, 0)
             self.assertTrue(saved_run.scorecard.next_steps)
 
+    async def test_data_channel_publishes_stage_progress_on_enter_advance_timeout_and_complete(self):
+        published: list[tuple[dict, dict]] = []
+
+        async def fake_publish(data, **kwargs):
+            published.append((json.loads(data.decode("utf-8")), kwargs))
+
+        room = types.SimpleNamespace(
+            local_participant=types.SimpleNamespace(publish_data=AsyncMock(side_effect=fake_publish))
+        )
+        plan = _make_sample_plan(plan_id="plan-dc-1", recommended_rounds=2)
+        ctx = self.agent.InterviewContext(
+            target_role=plan.role,
+            company=plan.company,
+            room=room,
+            difficulty=self.agent.Difficulty.MEDIUM,
+            llm_provider=self.agent.LLMProvider.GROQ,
+            plan=plan,
+            plan_id=plan.id,
+            max_rounds=2,
+            api_keys={"llm": "super-secret-api-key-never-leak"},
+        )
+
+        # Enter Round 1 Stage 1
+        s00 = self.agent.DynamicInterviewStageAgent(ctx)
+        s00.session = types.SimpleNamespace(say=AsyncMock(), update_agent=AsyncMock())
+        with patch.object(s00, "_start_stage_timer"):
+            await s00.on_enter()
+
+        # Advance via tool to Round 1 Stage 2
+        s01, _ = await s00.advance_stage(_RunContext(), candidate_summary="Good intro.")
+        s01.session = types.SimpleNamespace(say=AsyncMock(), update_agent=AsyncMock())
+
+        # Advance via timeout to Round 2 Stage 1
+        ctx.stage_start_time = 10.0
+        with (
+            patch.object(self.agent.asyncio, "sleep", new=AsyncMock()),
+            patch.object(self.agent.time, "time", return_value=200.0),
+        ):
+            await s01._timeout_watcher(90)
+        s10 = s01.session.update_agent.await_args.args[0]
+        s10.session = types.SimpleNamespace(say=AsyncMock())
+
+        # Complete interview on final stage
+        fake_scorecard_json = json.dumps(
+            {
+                "overall_score": 82,
+                "readiness_score": 80,
+                "strengths": ["Clear structure"],
+                "areas_to_improve": ["Add metrics"],
+                "next_steps": ["Practice evals"],
+            }
+        )
+        fake_client = _make_fake_openai_client(response_text=fake_scorecard_json)
+        with patch.object(self.agent, "AsyncOpenAI", return_value=fake_client):
+            await s10.advance_stage(_RunContext(), candidate_summary="Solid ML round.")
+
+        events = [payload["event"] for payload, _ in published]
+        self.assertEqual(events, ["enter", "advance", "timeout", "scoring", "complete"])
+
+        for payload, kwargs in published:
+            self.assertEqual(kwargs.get("topic"), self.agent.STAGE_PROGRESS_TOPIC)
+            self.assertIs(kwargs.get("reliable"), True)
+            self.assertIn("current_round", payload)
+            self.assertIn("total_rounds", payload)
+            self.assertIn("current_stage", payload)
+            self.assertIn("stage_title", payload)
+            # No secrets ever leaked into data channel
+            self.assertNotIn("super-secret-api-key-never-leak", json.dumps(payload))
+
+        self.assertEqual(published[0][0]["current_round"], 1)
+        self.assertEqual(published[0][0]["total_rounds"], 2)
+        self.assertEqual(published[0][0]["stage_title"], "Self Introduction")
+        self.assertEqual(published[1][0]["stage_title"], "Past Project Deep Dive")
+        self.assertEqual(published[2][0]["current_round"], 2)
+        self.assertEqual(published[2][0]["stage_title"], "Transformer & Eval Mechanics")
+        self.assertEqual(published[-1][0]["status"], "completed")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -64,6 +64,7 @@ type ActiveSession = {
   difficulty: Difficulty;
   experienceLevel: ExperienceLevel;
   totalRounds: number;
+  llmModel: string | null;
   previousBestScore: number | null;
 };
 
@@ -320,6 +321,7 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
         difficulty: selectedDifficulty,
         experienceLevel: activePlan.experience_level,
         totalRounds: roundsToRun,
+        llmModel: providersCatalog.length > 0 ? selectedModel : null,
         previousBestScore: activePlanBestScore,
       });
     } catch (caughtError) {
@@ -357,6 +359,7 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
         difficulty={activeSession.difficulty}
         experienceLevel={activeSession.experienceLevel}
         totalRounds={activeSession.totalRounds}
+        llmModel={activeSession.llmModel}
         previousBestScore={activeSession.previousBestScore}
         onPracticeAgain={() => {
           setActiveSession(null);

@@ -960,6 +960,92 @@ a { color: inherit; }
   font-size: .82rem;
 }
 
+/* ── Live Stage Progress Bar ─────────────────────────────────────────────── */
+
+.stage-progress-card {
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 16px 20px;
+  background: rgba(18, 22, 34, 0.72);
+  backdrop-filter: blur(20px);
+  display: grid;
+  gap: 12px;
+}
+.stage-progress-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.stage-progress-title-group { display: grid; gap: 3px; }
+.stage-round-kicker {
+  font-size: .76rem;
+  text-transform: uppercase;
+  letter-spacing: .1em;
+  color: var(--accent-2);
+  font-weight: 700;
+}
+.stage-current-name { font-size: 1rem; color: var(--text); }
+.stage-progress-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.stage-status-chip {
+  font-size: .75rem;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+.stage-status-active {
+  background: rgba(139, 124, 255, 0.14);
+  border-color: rgba(139, 124, 255, 0.4);
+  color: #cdc5ff;
+}
+.stage-status-scoring {
+  background: rgba(255, 200, 102, 0.14);
+  border-color: rgba(255, 200, 102, 0.4);
+  color: #ffe0a3;
+}
+.stage-status-completed {
+  background: rgba(52, 211, 153, 0.14);
+  border-color: rgba(52, 211, 153, 0.4);
+  color: #86efac;
+}
+.stage-progress-track {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.stage-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  transition: width 0.35s ease;
+}
+.stage-round-dots { display: flex; gap: 8px; flex-wrap: wrap; }
+.stage-round-pill {
+  font-size: .73rem;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+.stage-round-done {
+  background: rgba(52, 211, 153, 0.15);
+  border-color: rgba(52, 211, 153, 0.4);
+  color: #86efac;
+}
+.stage-round-current {
+  background: rgba(139, 124, 255, 0.22);
+  border-color: rgba(139, 124, 255, 0.55);
+  color: var(--text);
+}
+.stage-round-upcoming {
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+}
+
 /* ── Animations & Responsive Rules ───────────────────────────────────────── */
 
 @keyframes pulse { 50% { transform: scale(1.04); box-shadow: 0 0 110px rgba(139,124,255,.32); } }

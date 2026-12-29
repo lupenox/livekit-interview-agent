@@ -139,6 +139,8 @@ _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
 INTRO_TIMEOUT = 60
 PAST_TIMEOUT = 90
 
+STAGE_PROGRESS_TOPIC = "mockmate.stage"
+
 DEEPGRAM_MODEL = "nova-3"
 ELEVENLABS_MODEL = "eleven_v4"
 
@@ -726,6 +728,45 @@ def _format_wrap_up_speech(scorecard: InterviewScorecard) -> str:
     )
 
 
+async def _publish_stage_progress(
+    interview_ctx: "InterviewContext",
+    *,
+    event: str,
+    current_stage: str,
+    stage_title: str,
+    round_title: str = "",
+    stage_index: int = 1,
+    total_stages_in_round: int = 1,
+    status: str = "active",
+) -> None:
+    """Publish a lightweight, secret-free stage progress update over the LiveKit data channel."""
+    room = interview_ctx.room
+    local_participant = getattr(room, "local_participant", None)
+    publish_data = getattr(local_participant, "publish_data", None)
+    if not callable(publish_data):
+        return
+
+    payload = {
+        "type": "stage_update",
+        "event": event,
+        "current_round": max(1, int(interview_ctx.current_round or 1)),
+        "total_rounds": max(1, int(interview_ctx.total_rounds or 1)),
+        "round_title": round_title,
+        "current_stage": str(current_stage),
+        "stage_title": stage_title,
+        "stage_index": max(1, int(stage_index or 1)),
+        "total_stages_in_round": max(1, int(total_stages_in_round or 1)),
+        "status": status,
+    }
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    try:
+        result = publish_data(encoded, reliable=True, topic=STAGE_PROGRESS_TOPIC)
+        if inspect.isawaitable(result):
+            await result
+    except Exception as exc:
+        logger.debug("Skipping stage progress publish (%s).", type(exc).__name__)
+
+
 async def _finalize_and_score_interview(
     interview_ctx: InterviewContext,
     session: Optional[object] = None,
@@ -739,6 +780,13 @@ async def _finalize_and_score_interview(
             return interview_ctx.round_scores[-1]
 
     interview_ctx.transition_to(InterviewStage.SCORING_FEEDBACK)
+    await _publish_stage_progress(
+        interview_ctx,
+        event="scoring",
+        current_stage=str(InterviewStage.SCORING_FEEDBACK),
+        stage_title="Scoring & Feedback",
+        status="scoring",
+    )
     dialogue_turns = _collect_session_dialogue(session)
     scorecard = await _grade_interview_transcript(
         interview_ctx,
@@ -758,6 +806,13 @@ async def _finalize_and_score_interview(
         )
 
     interview_ctx.transition_to(InterviewStage.COMPLETED)
+    await _publish_stage_progress(
+        interview_ctx,
+        event="complete",
+        current_stage=str(InterviewStage.COMPLETED),
+        stage_title="Interview Complete",
+        status="completed",
+    )
     if session is not None:
         await _call_maybe_async(session, "say", _format_wrap_up_speech(scorecard))
     return scorecard
@@ -1006,6 +1061,16 @@ class DynamicInterviewStageAgent(BaseInterviewStageAgent):
             f"{self.stage_bp.title} [{self.stage_bp.stage}]"
         )
         await self._enter_stage(stage_label, self.stage_bp.duration_seconds)
+        await _publish_stage_progress(
+            self.ctx,
+            event="enter",
+            current_stage=str(self.stage_bp.stage),
+            stage_title=self.stage_bp.title,
+            round_title=self.round_bp.title,
+            stage_index=self.stage_index + 1,
+            total_stages_in_round=len(self.round_bp.stages),
+            status="active",
+        )
         await _call_maybe_async(self.session, "say", self._build_entry_greeting())
 
     def _advance_context_to(self, next_round_idx: int, next_stage_idx: int) -> "DynamicInterviewStageAgent":
@@ -1036,6 +1101,16 @@ class DynamicInterviewStageAgent(BaseInterviewStageAgent):
 
         next_round_idx, next_stage_idx = next_pos
         next_agent = self._advance_context_to(next_round_idx, next_stage_idx)
+        await _publish_stage_progress(
+            self.ctx,
+            event="advance",
+            current_stage=str(next_agent.stage_bp.stage),
+            stage_title=next_agent.stage_bp.title,
+            round_title=next_agent.round_bp.title,
+            stage_index=next_stage_idx + 1,
+            total_stages_in_round=len(next_agent.round_bp.stages),
+            status="active",
+        )
         return (
             next_agent,
             f"Transitioning to Round {next_round_idx + 1}, {next_agent.stage_bp.title}.",
@@ -1051,11 +1126,31 @@ class DynamicInterviewStageAgent(BaseInterviewStageAgent):
         self._record_stage_note("", ended_by="timeout")
         next_pos = self._next_position()
         if next_pos is None:
+            await _publish_stage_progress(
+                self.ctx,
+                event="timeout",
+                current_stage=str(self.stage_bp.stage),
+                stage_title=self.stage_bp.title,
+                round_title=self.round_bp.title,
+                stage_index=self.stage_index + 1,
+                total_stages_in_round=len(self.round_bp.stages),
+                status="active",
+            )
             await _finalize_and_score_interview(self.ctx, getattr(self, "session", None))
             return
 
         next_round_idx, next_stage_idx = next_pos
         next_agent = self._advance_context_to(next_round_idx, next_stage_idx)
+        await _publish_stage_progress(
+            self.ctx,
+            event="timeout",
+            current_stage=str(next_agent.stage_bp.stage),
+            stage_title=next_agent.stage_bp.title,
+            round_title=next_agent.round_bp.title,
+            stage_index=next_stage_idx + 1,
+            total_stages_in_round=len(next_agent.round_bp.stages),
+            status="active",
+        )
         await _call_maybe_async(
             self.session,
             "say",
@@ -1081,6 +1176,16 @@ class SelfIntroductionAgent(BaseInterviewStageAgent):
 
     async def on_enter(self):
         await self._enter_stage("SELF-INTRODUCTION", INTRO_TIMEOUT)
+        await _publish_stage_progress(
+            self.ctx,
+            event="enter",
+            current_stage=str(InterviewStage.SELF_INTRO),
+            stage_title="Self Introduction",
+            round_title="Intro & Background",
+            stage_index=1,
+            total_stages_in_round=2,
+            status="active",
+        )
         await self.session.say(
             "Hello! Thank you for joining this mock interview. "
             "Could you start by introducing yourself and telling me a bit about your background?"
@@ -1089,11 +1194,31 @@ class SelfIntroductionAgent(BaseInterviewStageAgent):
     @function_tool
     async def move_to_past_experience(self, context: RunContext[InterviewContext]):
         self.ctx.transition_to(InterviewStage.PAST_EXPERIENCE)
+        await _publish_stage_progress(
+            self.ctx,
+            event="advance",
+            current_stage=str(InterviewStage.PAST_EXPERIENCE),
+            stage_title="Past Experience",
+            round_title="Intro & Background",
+            stage_index=2,
+            total_stages_in_round=2,
+            status="active",
+        )
         next_agent = PastExperienceAgent(self.ctx)
         return next_agent, "Thank you. Now let's talk about a past project or role you're proud of."
 
     async def _on_stage_timeout(self):
         logger.warning("Time-based fallback triggered")
+        await _publish_stage_progress(
+            self.ctx,
+            event="timeout",
+            current_stage=str(InterviewStage.PAST_EXPERIENCE),
+            stage_title="Past Experience",
+            round_title="Intro & Background",
+            stage_index=2,
+            total_stages_in_round=2,
+            status="active",
+        )
         await self.session.say("To keep us on time, let's move into your past experience.")
         await _call_maybe_async(self.session, "update_agent", PastExperienceAgent(self.ctx))
 
@@ -1113,16 +1238,46 @@ class PastExperienceAgent(BaseInterviewStageAgent):
 
     async def on_enter(self):
         await self._enter_stage("PAST EXPERIENCE", PAST_TIMEOUT)
+        await _publish_stage_progress(
+            self.ctx,
+            event="enter",
+            current_stage=str(InterviewStage.PAST_EXPERIENCE),
+            stage_title="Past Experience",
+            round_title="Intro & Background",
+            stage_index=2,
+            total_stages_in_round=2,
+            status="active",
+        )
 
     @function_tool
     async def conclude_interview(self, context: RunContext[InterviewContext]):
         self.ctx.transition_to(InterviewStage.COMPLETED)
+        await _publish_stage_progress(
+            self.ctx,
+            event="complete",
+            current_stage=str(InterviewStage.COMPLETED),
+            stage_title="Interview Complete",
+            round_title="Intro & Background",
+            stage_index=2,
+            total_stages_in_round=2,
+            status="completed",
+        )
         await self.session.say(
             "Thank you for your time. You shared some great examples. Good luck with your interviews!"
         )
 
     async def _on_stage_timeout(self):
         self.ctx.current_stage = InterviewStage.COMPLETED
+        await _publish_stage_progress(
+            self.ctx,
+            event="timeout",
+            current_stage=str(InterviewStage.COMPLETED),
+            stage_title="Interview Complete",
+            round_title="Intro & Background",
+            stage_index=2,
+            total_stages_in_round=2,
+            status="completed",
+        )
         await self.session.say(
             "We've had a good discussion. Thank you for sharing your experience. "
             "That wraps up our mock interview. You did well."

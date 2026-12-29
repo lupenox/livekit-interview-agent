@@ -22,6 +22,7 @@ import {
   ControlBar,
   LiveKitRoom,
   RoomAudioRenderer,
+  useDataChannel,
   useVoiceAssistant,
 } from '@livekit/components-react';
 import {
@@ -30,6 +31,7 @@ import {
   Award,
   Building2,
   CheckCircle2,
+  Cpu,
   Flame,
   Layers,
   Loader2,
@@ -50,6 +52,7 @@ import {
   type Difficulty,
   type ExperienceLevel,
   type InterviewRunRecord,
+  type StageProgressEvent,
 } from '@/lib/types';
 
 export type { ConnectionDetails };
@@ -67,8 +70,71 @@ const STATUS_COPY: Record<string, string> = {
 };
 
 const DEFAULT_STATUS_COPY = 'Interview in progress';
+const STAGE_PROGRESS_TOPIC = 'mockmate.stage';
 const SCORECARD_POLL_INTERVAL_MS = 2000;
 const SCORECARD_MAX_POLLS = 10;
+
+const STAGE_EVENT_LABELS: Record<StageProgressEvent['event'], string> = {
+  enter: 'Live',
+  advance: 'Advancing',
+  timeout: 'Moving on time',
+  scoring: 'Grading scorecard',
+  complete: 'Complete',
+};
+
+function parseStageProgress(payload: Uint8Array): StageProgressEvent | null {
+  try {
+    const raw = new TextDecoder().decode(payload);
+    const parsed = JSON.parse(raw) as Partial<StageProgressEvent>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.type !== 'stage_update' ||
+      typeof parsed.current_round !== 'number' ||
+      typeof parsed.total_rounds !== 'number' ||
+      typeof parsed.current_stage !== 'string' ||
+      typeof parsed.stage_title !== 'string'
+    ) {
+      return null;
+    }
+    const event =
+      parsed.event && parsed.event in STAGE_EVENT_LABELS ? parsed.event : 'enter';
+    return {
+      type: 'stage_update',
+      event,
+      current_round: Math.max(1, Math.round(parsed.current_round)),
+      total_rounds: Math.max(1, Math.round(parsed.total_rounds)),
+      round_title: typeof parsed.round_title === 'string' ? parsed.round_title : undefined,
+      current_stage: parsed.current_stage,
+      stage_title: parsed.stage_title,
+      stage_index:
+        typeof parsed.stage_index === 'number' && parsed.stage_index >= 1
+          ? Math.round(parsed.stage_index)
+          : undefined,
+      total_stages_in_round:
+        typeof parsed.total_stages_in_round === 'number' && parsed.total_stages_in_round >= 1
+          ? Math.round(parsed.total_stages_in_round)
+          : undefined,
+      status:
+        parsed.status === 'scoring' || parsed.status === 'completed' ? parsed.status : 'active',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function computeProgressPercent(progress: StageProgressEvent | null, fallbackRounds: number): number {
+  if (!progress) return 4;
+  if (progress.status === 'completed' || progress.event === 'complete') return 100;
+  if (progress.status === 'scoring' || progress.event === 'scoring') return 94;
+  const totalRounds = Math.max(1, progress.total_rounds || fallbackRounds);
+  const completedRounds = Math.max(0, Math.min(totalRounds - 1, progress.current_round - 1));
+  const stagesInRound = Math.max(1, progress.total_stages_in_round ?? 1);
+  const stageIdx = Math.max(1, Math.min(stagesInRound, progress.stage_index ?? 1));
+  const roundFraction = (stageIdx - 0.5) / stagesInRound;
+  const raw = ((completedRounds + roundFraction) / totalRounds) * 90;
+  return Math.max(6, Math.min(92, Math.round(raw)));
+}
 
 function formatElapsed(totalSeconds: number): string {
   const minutes = Math.floor(totalSeconds / 60).toString().padStart(2, '0');
@@ -96,6 +162,7 @@ type InterviewRoomProps = {
   difficulty?: Difficulty;
   experienceLevel?: ExperienceLevel;
   totalRounds?: number;
+  llmModel?: string | null;
   previousBestScore?: number | null;
   onPracticeAgain?: () => void;
   onLeave: () => void;
@@ -108,6 +175,7 @@ type InterviewExperienceProps = {
   difficulty: Difficulty;
   experienceLevel?: ExperienceLevel;
   totalRounds: number;
+  llmModel?: string | null;
   onEndCall: () => void;
 };
 
@@ -121,6 +189,7 @@ export function InterviewRoom({
   difficulty = 'medium',
   experienceLevel,
   totalRounds = 1,
+  llmModel = null,
   previousBestScore = null,
   onPracticeAgain,
   onLeave,
@@ -168,6 +237,7 @@ export function InterviewRoom({
         difficulty={difficulty}
         experienceLevel={experienceLevel}
         totalRounds={totalRounds}
+        llmModel={llmModel}
         onEndCall={handleDisconnect}
       />
       <RoomAudioRenderer />
@@ -184,10 +254,19 @@ function InterviewExperience({
   difficulty,
   experienceLevel,
   totalRounds,
+  llmModel,
   onEndCall,
 }: InterviewExperienceProps) {
   const { state, audioTrack } = useVoiceAssistant();
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [stageProgress, setStageProgress] = useState<StageProgressEvent | null>(null);
+
+  useDataChannel(STAGE_PROGRESS_TOPIC, (message) => {
+    const parsed = parseStageProgress(message.payload);
+    if (parsed) {
+      setStageProgress(parsed);
+    }
+  });
 
   useEffect(() => {
     const timer = window.setInterval(() => setElapsedSeconds((seconds) => seconds + 1), 1000);
@@ -197,6 +276,10 @@ function InterviewExperience({
   const elapsed = formatElapsed(elapsedSeconds);
   const statusMessage = STATUS_COPY[state] ?? DEFAULT_STATUS_COPY;
   const difficultyMeta = DIFFICULTY_META[difficulty];
+  const displayTotalRounds = stageProgress?.total_rounds ?? totalRounds;
+  const displayCurrentRound = Math.min(displayTotalRounds, stageProgress?.current_round ?? 1);
+  const progressPercent = computeProgressPercent(stageProgress, totalRounds);
+  const progressStatusLabel = stageProgress ? STAGE_EVENT_LABELS[stageProgress.event] : 'Starting';
 
   return (
     <main className="interview-layout">
@@ -222,8 +305,14 @@ function InterviewExperience({
             </span>
             <span className="meta-pill">
               <Layers size={13} />
-              {totalRounds} {totalRounds === 1 ? 'round' : 'rounds'}
+              {displayTotalRounds} {displayTotalRounds === 1 ? 'round' : 'rounds'}
             </span>
+            {llmModel ? (
+              <span className="meta-pill">
+                <Cpu size={13} />
+                {llmModel}
+              </span>
+            ) : null}
           </div>
         </div>
 
@@ -235,6 +324,70 @@ function InterviewExperience({
           </div>
         </div>
       </header>
+
+      <section className="stage-progress-card" aria-label="Interview round and stage progress">
+        <div className="stage-progress-header">
+          <div className="stage-progress-title-group">
+            <span className="stage-round-kicker">
+              Round {displayCurrentRound} of {displayTotalRounds}
+              {stageProgress?.round_title ? ` · ${stageProgress.round_title}` : ''}
+            </span>
+            <strong className="stage-current-name">
+              {stageProgress?.stage_title ?? 'Connecting to opening stage…'}
+            </strong>
+          </div>
+
+          <div className="stage-progress-meta">
+            {stageProgress?.stage_index && stageProgress?.total_stages_in_round ? (
+              <span className="meta-pill">
+                Stage {stageProgress.stage_index}/{stageProgress.total_stages_in_round}
+              </span>
+            ) : null}
+            <span
+              className={`stage-status-chip stage-status-${stageProgress?.status ?? 'active'}`}
+            >
+              {progressStatusLabel}
+            </span>
+          </div>
+        </div>
+
+        <div
+          className="stage-progress-track"
+          role="progressbar"
+          aria-valuenow={progressPercent}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-label={`Interview progress ${progressPercent}%`}
+        >
+          <span className="stage-progress-fill" style={{ width: `${progressPercent}%` }} />
+        </div>
+
+        {displayTotalRounds > 1 ? (
+          <div className="stage-round-dots" aria-hidden="true">
+            {Array.from({ length: displayTotalRounds }, (_, index) => {
+              const roundNum = index + 1;
+              const isComplete =
+                stageProgress?.status === 'completed' || roundNum < displayCurrentRound;
+              const isCurrent =
+                stageProgress?.status !== 'completed' && roundNum === displayCurrentRound;
+              return (
+                <span
+                  key={roundNum}
+                  className={`stage-round-pill ${
+                    isComplete
+                      ? 'stage-round-done'
+                      : isCurrent
+                        ? 'stage-round-current'
+                        : 'stage-round-upcoming'
+                  }`}
+                >
+                  R{roundNum}
+                </span>
+              );
+            })}
+          </div>
+        ) : null}
+      </section>
 
       <section className="interviewer-card" aria-live="polite">
         <div className={`avatar-orbit avatar-${state}`}>

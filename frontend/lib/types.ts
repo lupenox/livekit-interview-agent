@@ -89,6 +89,19 @@ export type ProvidersCatalogResponse = {
   providers: LLMProviderCatalogItem[];
 };
 
+export type StageProgressEvent = {
+  type: 'stage_update';
+  event: 'enter' | 'advance' | 'timeout' | 'scoring' | 'complete';
+  current_round: number;
+  total_rounds: number;
+  round_title?: string;
+  current_stage: InterviewStage | string;
+  stage_title: string;
+  stage_index?: number;
+  total_stages_in_round?: number;
+  status?: 'active' | 'scoring' | 'completed';
+};
+
 // ── Interview Plan & Blueprint Models (Exact Match with `models.py`) ─────────
 
 export type StageBlueprint = {

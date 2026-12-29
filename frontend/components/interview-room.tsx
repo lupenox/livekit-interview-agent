@@ -31,10 +31,14 @@ import {
   Award,
   Building2,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cpu,
+  Crosshair,
   Flame,
   Layers,
   Loader2,
+  MessageSquareText,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -46,13 +50,16 @@ import {
 
 import { CreditsHealth } from './credits-health';
 import {
+  CATEGORY_SCORE_META,
   DIFFICULTY_META,
   EXPERIENCE_LEVEL_LABELS,
+  getWeakestDrillTarget,
   type ConnectionDetails,
   type Difficulty,
   type ExperienceLevel,
   type InterviewRunRecord,
   type StageProgressEvent,
+  type WeakestDrillTarget,
 } from '@/lib/types';
 
 export type { ConnectionDetails };
@@ -163,8 +170,10 @@ type InterviewRoomProps = {
   experienceLevel?: ExperienceLevel;
   totalRounds?: number;
   llmModel?: string | null;
+  focusArea?: string | null;
   previousBestScore?: number | null;
   onPracticeAgain?: () => void;
+  onDrillWeakestArea?: (target: WeakestDrillTarget) => void;
   onLeave: () => void;
 };
 
@@ -176,6 +185,7 @@ type InterviewExperienceProps = {
   experienceLevel?: ExperienceLevel;
   totalRounds: number;
   llmModel?: string | null;
+  focusArea?: string | null;
   onEndCall: () => void;
 };
 
@@ -190,8 +200,10 @@ export function InterviewRoom({
   experienceLevel,
   totalRounds = 1,
   llmModel = null,
+  focusArea = null,
   previousBestScore = null,
   onPracticeAgain,
+  onDrillWeakestArea,
   onLeave,
 }: InterviewRoomProps) {
   const [phase, setPhase] = useState<'live' | 'scorecard'>('live');
@@ -214,6 +226,7 @@ export function InterviewRoom({
         totalRounds={totalRounds}
         previousBestScore={previousBestScore}
         onPracticeAgain={onPracticeAgain ?? onLeave}
+        onDrillWeakestArea={onDrillWeakestArea}
         onLeave={onLeave}
       />
     );
@@ -238,6 +251,7 @@ export function InterviewRoom({
         experienceLevel={experienceLevel}
         totalRounds={totalRounds}
         llmModel={llmModel}
+        focusArea={focusArea}
         onEndCall={handleDisconnect}
       />
       <RoomAudioRenderer />
@@ -255,6 +269,7 @@ function InterviewExperience({
   experienceLevel,
   totalRounds,
   llmModel,
+  focusArea,
   onEndCall,
 }: InterviewExperienceProps) {
   const { state, audioTrack } = useVoiceAssistant();
@@ -311,6 +326,12 @@ function InterviewExperience({
               <span className="meta-pill">
                 <Cpu size={13} />
                 {llmModel}
+              </span>
+            ) : null}
+            {focusArea ? (
+              <span className="meta-pill meta-pill-emerald">
+                <Crosshair size={13} />
+                Drill: {focusArea.length > 42 ? `${focusArea.slice(0, 39)}…` : focusArea}
               </span>
             ) : null}
           </div>
@@ -448,8 +469,16 @@ type PostInterviewScorecardProps = {
   totalRounds: number;
   previousBestScore: number | null;
   onPracticeAgain: () => void;
+  onDrillWeakestArea?: (target: WeakestDrillTarget) => void;
   onLeave: () => void;
 };
+
+function formatTurnTime(iso: string): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+}
 
 function PostInterviewScorecard({
   runId,
@@ -459,11 +488,13 @@ function PostInterviewScorecard({
   totalRounds,
   previousBestScore,
   onPracticeAgain,
+  onDrillWeakestArea,
   onLeave,
 }: PostInterviewScorecardProps) {
   const [run, setRun] = useState<InterviewRunRecord | null>(null);
   const [polling, setPolling] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [transcriptOpen, setTranscriptOpen] = useState(false);
   const attemptsRef = useRef(0);
 
   const fetchRunOnce = useCallback(async (): Promise<boolean> => {
@@ -523,6 +554,8 @@ function PostInterviewScorecard({
 
   const scorecard = run?.scorecard ?? null;
   const difficultyMeta = DIFFICULTY_META[difficulty];
+  const weakestTarget = getWeakestDrillTarget(scorecard);
+  const verbatimTurns = run?.transcript ?? [];
 
   const overallScore = scorecard ? clampScore(scorecard.overall_score) : null;
   const readinessScore = scorecard ? clampScore(scorecard.readiness_score) : null;
@@ -610,6 +643,46 @@ function PostInterviewScorecard({
               </div>
             ) : null}
 
+            {scorecard.category_scores ? (
+              <div className="category-scores-card">
+                <div className="card-heading">
+                  <div className="card-heading-title">
+                    <Layers size={16} />
+                    <span>Category Sub-Scores</span>
+                  </div>
+                  <small className="muted-caption">0–100 rubric breakdown</small>
+                </div>
+
+                <div className="category-bars-grid">
+                  {CATEGORY_SCORE_META.map((meta) => {
+                    const raw = scorecard.category_scores?.[meta.key];
+                    const score = typeof raw === 'number' ? clampScore(raw) : 0;
+                    const isLowest = weakestTarget?.categoryKey === meta.key;
+                    return (
+                      <div
+                        key={meta.key}
+                        className={`category-bar-row ${isLowest ? 'category-bar-weakest' : ''}`}
+                      >
+                        <div className="category-bar-header">
+                          <span>
+                            {meta.label}
+                            {isLowest ? <em className="weakest-tag">Weakest</em> : null}
+                          </span>
+                          <strong className={`score-text-${scoreTone(score)}`}>{score}/100</strong>
+                        </div>
+                        <div className="score-progress-track">
+                          <span
+                            className={`score-progress-fill fill-${scoreTone(score)}`}
+                            style={{ width: `${score}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
             <div className="scorecard-feedback-grid">
               <div className="feedback-panel feedback-strengths">
                 <h3>
@@ -666,6 +739,52 @@ function PostInterviewScorecard({
                 <p>{run.transcript_summary}</p>
               </div>
             ) : null}
+
+            <div className="transcript-viewer-card">
+              <button
+                type="button"
+                className="transcript-viewer-toggle"
+                onClick={() => setTranscriptOpen((open) => !open)}
+                aria-expanded={transcriptOpen}
+              >
+                <span className="transcript-viewer-title">
+                  <MessageSquareText size={16} />
+                  <span>Verbatim Transcript</span>
+                  <span className="meta-pill">
+                    {verbatimTurns.length} {verbatimTurns.length === 1 ? 'turn' : 'turns'}
+                  </span>
+                </span>
+                {transcriptOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+              </button>
+
+              {transcriptOpen ? (
+                verbatimTurns.length > 0 ? (
+                  <ol className="transcript-turns-list">
+                    {verbatimTurns.map((turn, idx) => (
+                      <li
+                        key={`${idx}-${turn.role}-${turn.timestamp}`}
+                        className={`transcript-turn transcript-turn-${turn.role}`}
+                      >
+                        <div className="transcript-turn-meta">
+                          <strong>{turn.role === 'user' ? 'You' : 'Interviewer'}</strong>
+                          {turn.stage_title ? (
+                            <span>
+                              Round {turn.round_index} · {turn.stage_title}
+                            </span>
+                          ) : null}
+                          {turn.timestamp ? <span>{formatTurnTime(turn.timestamp)}</span> : null}
+                        </div>
+                        <p>{turn.text}</p>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="transcript-empty-note">
+                    No verbatim turn-by-turn transcript was captured for this session.
+                  </p>
+                )
+              ) : null}
+            </div>
           </>
         ) : (
           <div className="scorecard-waiting">
@@ -700,7 +819,21 @@ function PostInterviewScorecard({
         )}
 
         <div className="scorecard-actions">
-          <button type="button" className="primary-button" onClick={onPracticeAgain}>
+          {weakestTarget && onDrillWeakestArea ? (
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => onDrillWeakestArea(weakestTarget)}
+            >
+              <Crosshair size={17} />
+              <span>Drill Weakest Area: {weakestTarget.label}</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className={weakestTarget && onDrillWeakestArea ? 'secondary-button' : 'primary-button'}
+            onClick={onPracticeAgain}
+          >
             <RotateCcw size={17} />
             <span>Practice Again</span>
           </button>

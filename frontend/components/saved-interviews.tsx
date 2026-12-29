@@ -16,19 +16,24 @@ import {
   Building2,
   ChevronDown,
   ChevronUp,
+  Crosshair,
   FileText,
   History,
   Loader2,
+  MessageSquareText,
   Play,
   RefreshCw,
   TrendingUp,
 } from 'lucide-react';
 
 import {
+  CATEGORY_SCORE_META,
   DIFFICULTY_META,
   EXPERIENCE_LEVEL_LABELS,
+  getWeakestDrillTarget,
   type InterviewPlanSummary,
   type InterviewRunRecord,
+  type WeakestDrillTarget,
 } from '@/lib/types';
 
 // ── Formatting Helpers ───────────────────────────────────────────────────────
@@ -57,18 +62,21 @@ type SavedInterviewsProps = {
   refreshKey: number;
   activePlanId: string | null;
   onSelectPlan: (summary: InterviewPlanSummary) => void;
+  onDrillWeakestArea?: (summary: InterviewPlanSummary, target: WeakestDrillTarget) => void;
 };
 
 export function SavedInterviews({
   refreshKey,
   activePlanId,
   onSelectPlan,
+  onDrillWeakestArea,
 }: SavedInterviewsProps) {
   const [plans, setPlans] = useState<InterviewPlanSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const [expandedPlanId, setExpandedPlanId] = useState<string | null>(null);
+  const [expandedTranscriptRunId, setExpandedTranscriptRunId] = useState<string | null>(null);
   const [runsByPlan, setRunsByPlan] = useState<Record<string, InterviewRunRecord[]>>({});
   const [loadingRunsPlanId, setLoadingRunsPlanId] = useState<string | null>(null);
 
@@ -299,10 +307,92 @@ export function SavedInterviews({
                                 </div>
                               ) : null}
 
+                              {run.scorecard?.category_scores ? (
+                                <div className="run-category-chips">
+                                  {CATEGORY_SCORE_META.map((meta) => {
+                                    const val = run.scorecard?.category_scores?.[meta.key];
+                                    if (typeof val !== 'number') return null;
+                                    return (
+                                      <span
+                                        key={meta.key}
+                                        className={`score-chip score-${scoreTone(val)}`}
+                                      >
+                                        {meta.shortLabel} {Math.round(val)}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              ) : null}
+
                               {run.scorecard && run.scorecard.strengths.length > 0 ? (
                                 <p className="run-highlight">
                                   Strength: {run.scorecard.strengths[0]}
                                 </p>
+                              ) : null}
+
+                              {run.focus_area ? (
+                                <p className="run-highlight">Drill focus: {run.focus_area}</p>
+                              ) : null}
+
+                              <div className="run-row-actions">
+                                {run.transcript && run.transcript.length > 0 ? (
+                                  <button
+                                    type="button"
+                                    className="ghost-button run-mini-button"
+                                    onClick={() =>
+                                      setExpandedTranscriptRunId((current) =>
+                                        current === run.id ? null : run.id,
+                                      )
+                                    }
+                                  >
+                                    <MessageSquareText size={13} />
+                                    <span>
+                                      {expandedTranscriptRunId === run.id
+                                        ? 'Hide Transcript'
+                                        : `Transcript (${run.transcript.length})`}
+                                    </span>
+                                  </button>
+                                ) : null}
+
+                                {(() => {
+                                  const target = getWeakestDrillTarget(run.scorecard);
+                                  if (!target || !onDrillWeakestArea) return null;
+                                  return (
+                                    <button
+                                      type="button"
+                                      className="practice-again-button run-mini-button"
+                                      onClick={() => onDrillWeakestArea(summary, target)}
+                                    >
+                                      <Crosshair size={13} />
+                                      <span>Drill: {target.label}</span>
+                                    </button>
+                                  );
+                                })()}
+                              </div>
+
+                              {expandedTranscriptRunId === run.id &&
+                              run.transcript &&
+                              run.transcript.length > 0 ? (
+                                <ol className="transcript-turns-list transcript-turns-compact">
+                                  {run.transcript.map((turn, idx) => (
+                                    <li
+                                      key={`${run.id}-${idx}`}
+                                      className={`transcript-turn transcript-turn-${turn.role}`}
+                                    >
+                                      <div className="transcript-turn-meta">
+                                        <strong>
+                                          {turn.role === 'user' ? 'You' : 'Interviewer'}
+                                        </strong>
+                                        {turn.stage_title ? (
+                                          <span>
+                                            R{turn.round_index} · {turn.stage_title}
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                      <p>{turn.text}</p>
+                                    </li>
+                                  ))}
+                                </ol>
                               ) : null}
                             </li>
                           );

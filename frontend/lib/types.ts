@@ -138,12 +138,30 @@ export type InterviewPlan = {
   expires_at: string;
 };
 
+export type CategoryScoreKey =
+  | 'technical_depth'
+  | 'ai_system_design'
+  | 'communication_structure'
+  | 'debugging_problem_solving'
+  | 'ownership_impact';
+
+export type CategoryScores = Record<CategoryScoreKey, number>;
+
 export type InterviewScorecard = {
   overall_score: number;
   readiness_score: number;
+  category_scores?: CategoryScores | null;
   strengths: string[];
   areas_to_improve: string[];
   next_steps: string[];
+};
+
+export type WeakestDrillTarget = {
+  label: string;
+  focusArea: string;
+  categoryKey: CategoryScoreKey | null;
+  score: number | null;
+  preferredRoundType: InterviewRound | null;
 };
 
 export type TranscriptTurn = {
@@ -284,3 +302,86 @@ export const ROUND_TYPE_LABELS: Record<InterviewRound, string> = {
   round_3_system_design: 'System Design',
   round_4_behavioral: 'Behavioral',
 };
+
+export const CATEGORY_SCORE_META: ReadonlyArray<{
+  key: CategoryScoreKey;
+  label: string;
+  shortLabel: string;
+  preferredRoundType: InterviewRound;
+}> = [
+  {
+    key: 'technical_depth',
+    label: 'Technical Depth',
+    shortLabel: 'Technical',
+    preferredRoundType: 'round_2_technical',
+  },
+  {
+    key: 'ai_system_design',
+    label: 'AI System Design & Trade-offs',
+    shortLabel: 'System Design',
+    preferredRoundType: 'round_3_system_design',
+  },
+  {
+    key: 'communication_structure',
+    label: 'Communication & Structure',
+    shortLabel: 'Communication',
+    preferredRoundType: 'round_1_intro',
+  },
+  {
+    key: 'debugging_problem_solving',
+    label: 'Debugging & Problem Solving',
+    shortLabel: 'Debugging',
+    preferredRoundType: 'round_2_technical',
+  },
+  {
+    key: 'ownership_impact',
+    label: 'Ownership & Impact',
+    shortLabel: 'Ownership',
+    preferredRoundType: 'round_4_behavioral',
+  },
+];
+
+export function getWeakestDrillTarget(
+  scorecard: InterviewScorecard | null | undefined,
+): WeakestDrillTarget | null {
+  if (!scorecard) return null;
+
+  const topArea = scorecard.areas_to_improve.find((item) => item.trim().length > 0)?.trim() ?? null;
+  const categories = scorecard.category_scores;
+
+  if (categories) {
+    let lowestMeta = CATEGORY_SCORE_META[0];
+    let lowestScore = Number.POSITIVE_INFINITY;
+    for (const meta of CATEGORY_SCORE_META) {
+      const value = categories[meta.key];
+      if (typeof value === 'number' && Number.isFinite(value) && value < lowestScore) {
+        lowestScore = value;
+        lowestMeta = meta;
+      }
+    }
+    if (Number.isFinite(lowestScore)) {
+      const focusArea = topArea
+        ? `${lowestMeta.label} — ${topArea}`.slice(0, 180)
+        : lowestMeta.label;
+      return {
+        label: lowestMeta.label,
+        focusArea,
+        categoryKey: lowestMeta.key,
+        score: Math.round(lowestScore),
+        preferredRoundType: lowestMeta.preferredRoundType,
+      };
+    }
+  }
+
+  if (topArea) {
+    return {
+      label: topArea.length > 44 ? `${topArea.slice(0, 41)}…` : topArea,
+      focusArea: topArea.slice(0, 180),
+      categoryKey: null,
+      score: null,
+      preferredRoundType: null,
+    };
+  }
+
+  return null;
+}

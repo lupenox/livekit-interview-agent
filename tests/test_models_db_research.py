@@ -33,6 +33,7 @@ if str(REPO_ROOT) not in sys.path:
 import db
 import models
 from models import (
+    CategoryScores,
     DIFFICULTY_MODIFIERS,
     Difficulty,
     ExperienceLevel,
@@ -250,6 +251,7 @@ class ModelsTests(unittest.TestCase):
 
         # Strict extra="forbid" produces additionalProperties: false for xAI strict mode
         for model_cls in (
+            CategoryScores,
             StageBlueprint,
             RoundBlueprint,
             ResearchedInterviewPlan,
@@ -265,6 +267,25 @@ class ModelsTests(unittest.TestCase):
         # Unknown fields rejected by strict models
         with self.assertRaises(ValidationError):
             InterviewScorecard(overall_score=80, unexpected_field="nope")  # type: ignore[call-arg]
+
+        # Legacy scorecards without category_scores validate cleanly; new scorecards store all 5
+        legacy_sc = InterviewScorecard.model_validate_json(
+            '{"overall_score": 77, "readiness_score": 74, "strengths": ["Clear"], "areas_to_improve": [], "next_steps": []}'
+        )
+        self.assertIsNone(legacy_sc.category_scores)
+
+        upgraded_sc = InterviewScorecard(
+            overall_score=84,
+            readiness_score=82,
+            category_scores=CategoryScores(
+                technical_depth=88,
+                ai_system_design=72,
+                communication_structure=90,
+                debugging_problem_solving=80,
+                ownership_impact=85,
+            ),
+        )
+        self.assertEqual(upgraded_sc.category_scores.ai_system_design, 72)
 
         # Duration & bounds validation
         with self.assertRaises(ValidationError):

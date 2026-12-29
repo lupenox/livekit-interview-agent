@@ -118,6 +118,18 @@ DIFFICULTY_MODIFIERS: dict[Difficulty, str] = {
 # ── Scorecard & Research Blueprints (Pydantic v2, strict extra="forbid") ─────
 
 
+class CategoryScores(BaseModel):
+    """Granular 0-100 rubric breakdown across five AI engineering dimensions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    technical_depth: int = Field(default=0, ge=0, le=100)
+    ai_system_design: int = Field(default=0, ge=0, le=100)
+    communication_structure: int = Field(default=0, ge=0, le=100)
+    debugging_problem_solving: int = Field(default=0, ge=0, le=100)
+    ownership_impact: int = Field(default=0, ge=0, le=100)
+
+
 class InterviewScorecard(BaseModel):
     """End-of-interview evaluation rubric (strict Pydantic v2 model)."""
 
@@ -125,6 +137,7 @@ class InterviewScorecard(BaseModel):
 
     overall_score: int = Field(default=0, ge=0, le=100)
     readiness_score: int = Field(default=0, ge=0, le=100)
+    category_scores: CategoryScores | None = None
     strengths: list[str] = Field(default_factory=list)
     areas_to_improve: list[str] = Field(default_factory=list)
     next_steps: list[str] = Field(default_factory=list)
@@ -240,6 +253,7 @@ class InterviewRunRecord(BaseModel):
 
 
 __all__ = [
+    "CategoryScores",
     "DIFFICULTY_MODIFIERS",
     "Difficulty",
     "ExperienceLevel",

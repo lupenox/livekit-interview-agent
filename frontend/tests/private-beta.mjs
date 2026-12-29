@@ -191,7 +191,20 @@ db.migrate(conn)
 db.complete_run(
     conn,
     sys.argv[2],
-    models.InterviewScorecard(overall_score=88, readiness_score=85, strengths=["Clear RAG design"], areas_to_improve=["Latency math"], next_steps=["Drill p99 budgets"]),
+    models.InterviewScorecard(
+        overall_score=88,
+        readiness_score=85,
+        category_scores=models.CategoryScores(
+            technical_depth=90,
+            ai_system_design=72,
+            communication_structure=86,
+            debugging_problem_solving=84,
+            ownership_impact=88,
+        ),
+        strengths=["Clear RAG design"],
+        areas_to_improve=["Latency math"],
+        next_steps=["Drill p99 budgets"],
+    ),
     transcript_summary="Strong intro.",
     transcript=[
         {"role": "assistant", "text": "Walk me through your project.", "timestamp": "2026-12-28T10:00:00.000Z", "round_index": 1, "stage": "self_introduction", "stage_title": "Self Introduction"},
@@ -199,6 +212,7 @@ db.complete_run(
     ],
     stage_summaries=[{"round_index": 1, "stage": "self_introduction", "summary": "Strong intro."}],
     rounds_completed=1,
+    rubric_version="v2",
 )
 conn.close()
 `, join(dir, key('alice'), 'interviews.db'), first.runId);
@@ -208,6 +222,7 @@ conn.close()
     assert.equal(result.run.plan_id, 'alice-plan');
     assert.equal(result.run.llm_provider, 'grok');
     assert.equal(result.run.llm_model, 'grok-4.6');
+    assert.equal(result.run.scorecard.category_scores.ai_system_design, 72);
     assert.equal(result.run.transcript.length, 2);
     assert.equal(result.run.transcript[1].text, 'Alice private verbatim answer.');
     assert.equal(result.run.stage_summaries.length, 1);
@@ -216,6 +231,22 @@ conn.close()
     await call(detail + '&planId=bob-plan', alice, 404);
     assert.deepEqual(await (await call(runs, bob, 200)).json(), { runs: [] });
     assert.deepEqual(await (await call(runs + '?userId=' + key('alice'), bob, 200)).json(), { runs: [] });
+
+    // Focused drill on Alice's plan succeeds for Alice and is denied (404) for Bob
+    await call(token, bob, 404, {
+      planId: 'alice-plan', totalRounds: 1, focusArea: 'AI System Design — Latency math',
+    });
+    const drill = await (await call(token, alice, 200, {
+      planId: 'alice-plan', totalRounds: 1, startRoundIndex: 1,
+      focusArea: 'AI System Design — Latency math',
+    })).json();
+    const drillClaims = JSON.parse(Buffer.from(drill.token.split('.')[1], 'base64url').toString());
+    assert.equal(drillClaims.video.canPublishData, false);
+    assert.ok(Buffer.byteLength(drillClaims.metadata) < 1024);
+    assert.equal(JSON.parse(drillClaims.metadata).startRoundIndex, 1);
+    const drillRun = await (await call(runs + '?runId=' + drill.runId, alice, 200)).json();
+    assert.equal(drillRun.run.focus_area, 'AI System Design — Latency math');
+    await call(runs + '?runId=' + drill.runId, bob, 404);
   });
 
   await t.test('rate limits and revocation apply to existing sessions', async () => {

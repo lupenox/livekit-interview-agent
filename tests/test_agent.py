@@ -1692,6 +1692,66 @@ class DynamicInterviewRunnerTests(unittest.IsolatedAsyncioTestCase):
             # No audio keys persisted
             self.assertNotIn("audio", raw_row["transcript_json"].lower())
 
+    async def test_category_scores_parsing_and_focused_drill_round_targeting(self):
+        # 1) Category sub-scores parsed and clamped from grading output
+        raw_json = json.dumps(
+            {
+                "overall_score": 83,
+                "readiness_score": 79,
+                "category_scores": {
+                    "technical_depth": 91.6,
+                    "ai_system_design": 62,
+                    "communication_structure": 88,
+                    "debugging_problem_solving": 105,
+                    "ownership_impact": -5,
+                },
+                "strengths": ["Strong ML fundamentals"],
+                "areas_to_improve": ["Latency SLO math"],
+                "next_steps": ["Drill AI system design"],
+            }
+        )
+        parsed = self.agent._parse_scorecard_response(raw_json)
+        self.assertIsNotNone(parsed.category_scores)
+        assert parsed.category_scores is not None
+        self.assertEqual(parsed.category_scores.technical_depth, 92)
+        self.assertEqual(parsed.category_scores.ai_system_design, 62)
+        self.assertEqual(parsed.category_scores.debugging_problem_solving, 100)
+        self.assertEqual(parsed.category_scores.ownership_impact, 0)
+
+        # 2) Legacy response without category_scores remains valid (category_scores=None)
+        legacy = self.agent._parse_scorecard_response(
+            '{"overall_score": 75, "readiness_score": 72, "strengths": [], "areas_to_improve": [], "next_steps": []}'
+        )
+        self.assertIsNone(legacy.category_scores)
+
+        # 3) Focused drill starts on requested round index and injects FOCUSED DRILL TARGET
+        plan = _make_sample_plan(plan_id="plan-drill-1", recommended_rounds=3)
+        drill_ctx = self.agent._build_interview_context(
+            session_config={
+                "planId": plan.id,
+                "totalRounds": 1,
+                "startRoundIndex": 2,
+                "focusArea": "AI System Design & Trade-offs — Latency SLO math",
+            },
+            room=object(),
+            llm_provider=self.agent.LLMProvider.GROQ,
+            api_keys={"llm": "test"},
+        )
+        # Attach plan directly to verify _active_rounds and DynamicInterviewStageAgent behavior
+        drill_ctx.plan = plan
+        drill_ctx.start_round_index = 2
+        drill_ctx.max_rounds = 1
+        drill_ctx.focus_area = "AI System Design & Trade-offs — Latency SLO math"
+
+        active = self.agent._active_rounds(drill_ctx)
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0].round_type, models.InterviewRound.SYSTEM_DESIGN)
+
+        drill_agent = self.agent.DynamicInterviewStageAgent(drill_ctx, round_index=0, stage_index=0)
+        self.assertIn("FOCUSED DRILL TARGET", drill_agent.instructions)
+        self.assertIn("Latency SLO math", drill_agent.instructions)
+        self.assertIn("focused drill", drill_agent._build_entry_greeting().lower())
+
 
 if __name__ == "__main__":
     unittest.main()

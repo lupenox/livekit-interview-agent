@@ -22,6 +22,7 @@ import {
   CheckCircle2,
   Clock,
   Cpu,
+  Crosshair,
   ExternalLink,
   FileText,
   Flame,
@@ -32,6 +33,7 @@ import {
   RefreshCw,
   Sliders,
   Sparkles,
+  X,
 } from 'lucide-react';
 
 import {
@@ -85,6 +87,11 @@ type PlanPreviewProps = {
   onDifficultyChange: (difficulty: Difficulty) => void;
   totalRounds: number;
   onTotalRoundsChange: (rounds: number) => void;
+  startRoundIndex?: number;
+  onStartRoundIndexChange?: (index: number) => void;
+  focusArea?: string;
+  onFocusAreaChange?: (value: string) => void;
+  onClearDrillFocus?: () => void;
   providers: LLMProviderCatalogItem[];
   selectedProvider: LLMProviderId;
   selectedModel: string;
@@ -107,6 +114,11 @@ export function PlanPreview({
   onDifficultyChange,
   totalRounds,
   onTotalRoundsChange,
+  startRoundIndex = 0,
+  onStartRoundIndexChange,
+  focusArea = '',
+  onFocusAreaChange,
+  onClearDrillFocus,
   providers,
   selectedProvider,
   selectedModel,
@@ -120,14 +132,16 @@ export function PlanPreview({
   onBackToForm,
 }: PlanPreviewProps) {
   const maxRounds = Math.max(1, plan.rounds.length);
-  const effectiveRounds = Math.max(1, Math.min(maxRounds, totalRounds));
+  const clampedStartIndex = Math.max(0, Math.min(maxRounds - 1, startRoundIndex));
+  const remainingRounds = Math.max(1, maxRounds - clampedStartIndex);
+  const effectiveRounds = Math.max(1, Math.min(remainingRounds, totalRounds));
   const difficultyIndex = Math.max(0, DIFFICULTY_LEVELS.indexOf(difficulty));
   const difficultyInfo = DIFFICULTY_META[difficulty];
   const activeProviderEntry =
     providers.find((item) => item.id === selectedProvider) ?? providers[0] ?? null;
 
   const { totalDurationSeconds, totalStages } = useMemo(() => {
-    const included = plan.rounds.slice(0, effectiveRounds);
+    const included = plan.rounds.slice(clampedStartIndex, clampedStartIndex + effectiveRounds);
     let duration = 0;
     let stages = 0;
     for (const round of included) {
@@ -137,7 +151,7 @@ export function PlanPreview({
       }
     }
     return { totalDurationSeconds: duration, totalStages: stages };
-  }, [plan.rounds, effectiveRounds]);
+  }, [plan.rounds, clampedStartIndex, effectiveRounds]);
 
   const hasResumeInsights =
     plan.resume_highlights.length > 0 || plan.resume_questions.length > 0;
@@ -217,6 +231,57 @@ export function PlanPreview({
           </div>
         </div>
       </header>
+
+      {/* ── Focused Drill Banner (when launched from Drill Weakest Area) ── */}
+      {focusArea.trim() ? (
+        <div className="glass-card drill-focus-banner">
+          <div className="drill-focus-header">
+            <div className="card-heading-title">
+              <Crosshair size={17} />
+              <span>Focused Drill Mode (1-Round Preset · Editable)</span>
+            </div>
+            {onClearDrillFocus ? (
+              <button
+                type="button"
+                className="ghost-button run-mini-button"
+                onClick={onClearDrillFocus}
+              >
+                <X size={14} />
+                <span>Clear Drill Focus</span>
+              </button>
+            ) : null}
+          </div>
+
+          <div className="drill-focus-controls">
+            <label className="compact-label drill-focus-input">
+              <span>Targeted weakness / drill focus</span>
+              <input
+                value={focusArea}
+                onChange={(event) => onFocusAreaChange?.(event.target.value)}
+                maxLength={180}
+                placeholder="e.g. AI System Design & Trade-offs — latency math"
+              />
+            </label>
+
+            {plan.rounds.length > 1 && onStartRoundIndexChange ? (
+              <label className="compact-label">
+                <span>Starting round</span>
+                <select
+                  value={clampedStartIndex}
+                  onChange={(event) => onStartRoundIndexChange(Number(event.target.value))}
+                  aria-label="Starting round for focused drill"
+                >
+                  {plan.rounds.map((round, index) => (
+                    <option key={`${round.round_type}-${index}`} value={index}>
+                      Round {index + 1}: {round.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       {/* ── Interactive Controls: Difficulty Slider + Rounds Selector ── */}
       <div className="controls-grid">
@@ -414,14 +479,16 @@ export function PlanPreview({
             <span>Interview Loop Breakdown</span>
           </div>
           <small className="muted-caption">
-            First {effectiveRounds} {effectiveRounds === 1 ? 'round' : 'rounds'} active in this
-            session
+            {clampedStartIndex > 0
+              ? `Starting at Round ${clampedStartIndex + 1} (${effectiveRounds} ${effectiveRounds === 1 ? 'round' : 'rounds'} active)`
+              : `First ${effectiveRounds} ${effectiveRounds === 1 ? 'round' : 'rounds'} active in this session`}
           </small>
         </div>
 
         <div className="rounds-list">
           {plan.rounds.map((round, roundIndex) => {
-            const included = roundIndex < effectiveRounds;
+            const included =
+              roundIndex >= clampedStartIndex && roundIndex < clampedStartIndex + effectiveRounds;
             const roundDuration = round.stages.reduce((sum, st) => sum + st.duration_seconds, 0);
             return (
               <article
@@ -616,7 +683,7 @@ export function PlanPreview({
               </>
             ) : (
               <>
-                <span>Start Voice Interview</span>
+                <span>{focusArea.trim() ? 'Start Focused Drill' : 'Start Voice Interview'}</span>
                 <ArrowRight size={19} />
               </>
             )}

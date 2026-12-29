@@ -43,6 +43,8 @@ type TokenRequest = {
   difficulty?: string;
   experienceLevel?: string;
   totalRounds?: number;
+  startRoundIndex?: number;
+  focusArea?: string;
   company?: string;
   llmProvider?: string;
   llmModel?: string;
@@ -103,7 +105,11 @@ export async function POST(request: Request) {
           body.participantName,
           body.llmProvider,
           body.llmModel,
-        ].some(v => v !== undefined && v !== null && typeof v !== 'string')) {
+          body.focusArea,
+        ].some(v => v !== undefined && v !== null && typeof v !== 'string') ||
+        (body.startRoundIndex !== undefined &&
+          body.startRoundIndex !== null &&
+          (typeof body.startRoundIndex !== 'number' || !Number.isFinite(body.startRoundIndex)))) {
       return problem(400, 'Invalid interview settings.');
     }
 
@@ -132,16 +138,22 @@ export async function POST(request: Request) {
       plan?.experience_level ?? 'entry_level',
     );
     const maxRounds = plan ? Math.max(1, plan.rounds.length) : 4;
+    const startRoundIndex =
+      typeof body.startRoundIndex === 'number' && Number.isFinite(body.startRoundIndex)
+        ? Math.max(0, Math.min(maxRounds - 1, Math.round(body.startRoundIndex)))
+        : 0;
+    const remainingRounds = Math.max(1, maxRounds - startRoundIndex);
     const totalRounds = clampRounds(
       body.totalRounds,
-      maxRounds,
+      remainingRounds,
       plan?.recommended_rounds ?? 1,
     );
     const company = (body.company?.trim() || plan?.company || '').slice(0, 100) || undefined;
+    const focusArea = body.focusArea?.trim().slice(0, 180) || undefined;
 
     const runId = plan ? randomUUID() : null;
 
-    // Keep JWT metadata strictly compact (< 1 KiB); agent hydrates full plan from SQLite via planId.
+    // Keep JWT metadata strictly compact (< 1 KiB); agent hydrates full plan & focusArea from SQLite.
     const metadataPayload: Record<string, string | number> = {
       targetRole,
       difficulty,
@@ -151,9 +163,17 @@ export async function POST(request: Request) {
     if (planId) metadataPayload.planId = planId;
     if (runId) metadataPayload.runId = runId;
     if (company) metadataPayload.company = company;
+    if (startRoundIndex > 0) metadataPayload.startRoundIndex = startRoundIndex;
     if (modelSelection.explicit) {
       metadataPayload.llmProvider = modelSelection.llmProvider;
       metadataPayload.llmModel = modelSelection.llmModel;
+    }
+    if (focusArea) {
+      const compactFocus = focusArea.slice(0, 120);
+      const candidate = JSON.stringify({ ...metadataPayload, focusArea: compactFocus });
+      if (Buffer.byteLength(candidate, 'utf-8') < MAX_METADATA_BYTES) {
+        metadataPayload.focusArea = compactFocus;
+      }
     }
 
     const metadata = JSON.stringify(metadataPayload);
@@ -192,6 +212,7 @@ export async function POST(request: Request) {
         llmProvider: modelSelection.explicit ? modelSelection.llmProvider : null,
         llmModel: modelSelection.explicit ? modelSelection.llmModel : null,
         totalRounds,
+        focusArea: focusArea ?? null,
       });
     }
     assignRoom(member, roomName, identity, planId ?? null, runId);

@@ -55,6 +55,7 @@ import {
   type LLMProviderId,
   type ProvidersCatalogResponse,
   type ResearchPlanResponse,
+  type WeakestDrillTarget,
 } from '@/lib/types';
 
 type ActiveSession = {
@@ -65,6 +66,7 @@ type ActiveSession = {
   experienceLevel: ExperienceLevel;
   totalRounds: number;
   llmModel: string | null;
+  focusArea: string | null;
   previousBestScore: number | null;
 };
 
@@ -92,6 +94,8 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
   const [activePlanBestScore, setActivePlanBestScore] = useState<number | null>(null);
   const [selectedDifficulty, setSelectedDifficulty] = useState<Difficulty>('medium');
   const [selectedRounds, setSelectedRounds] = useState<number>(2);
+  const [startRoundIndex, setStartRoundIndex] = useState<number>(0);
+  const [focusArea, setFocusArea] = useState<string>('');
   const [providersCatalog, setProvidersCatalog] = useState<LLMProviderCatalogItem[]>([]);
   const [selectedProvider, setSelectedProvider] = useState<LLMProviderId>('groq');
   const [selectedModel, setSelectedModel] = useState<string>('llama-3.3-70b-versatile');
@@ -219,6 +223,8 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
       setSelectedRounds(
         Math.max(1, Math.min(result.plan.rounds.length, result.plan.recommended_rounds)),
       );
+      setStartRoundIndex(0);
+      setFocusArea('');
       setSavedRefreshKey((prev) => prev + 1);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (caughtError) {
@@ -275,6 +281,29 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
     setSelectedRounds(
       Math.max(1, Math.min(summary.plan.rounds.length, summary.plan.recommended_rounds)),
     );
+    setStartRoundIndex(0);
+    setFocusArea('');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function openPrefilledDrillPreview(
+    plan: InterviewPlan,
+    target: WeakestDrillTarget,
+    bestScore: number | null,
+  ) {
+    const matchedRoundIndex = target.preferredRoundType
+      ? plan.rounds.findIndex((round) => round.round_type === target.preferredRoundType)
+      : -1;
+    setActiveSession(null);
+    setResearchError('');
+    setLaunchError('');
+    setActivePlan(plan);
+    setActivePlanCached(true);
+    setActivePlanBestScore(bestScore);
+    setSelectedRounds(1);
+    setStartRoundIndex(matchedRoundIndex >= 0 ? matchedRoundIndex : 0);
+    setFocusArea(target.focusArea);
+    setSavedRefreshKey((prev) => prev + 1);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
@@ -284,7 +313,10 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
     setIsStartingRoom(true);
 
     try {
-      const roundsToRun = Math.max(1, Math.min(activePlan.rounds.length, selectedRounds));
+      const clampedStart = Math.max(0, Math.min(activePlan.rounds.length - 1, startRoundIndex));
+      const remainingRounds = Math.max(1, activePlan.rounds.length - clampedStart);
+      const roundsToRun = Math.max(1, Math.min(remainingRounds, selectedRounds));
+      const cleanFocus = focusArea.trim() || undefined;
       const response = await fetch('/api/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -295,6 +327,8 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
           difficulty: selectedDifficulty,
           experienceLevel: activePlan.experience_level,
           totalRounds: roundsToRun,
+          startRoundIndex: clampedStart > 0 ? clampedStart : undefined,
+          focusArea: cleanFocus,
           company: activePlan.company ?? undefined,
           llmProvider: providersCatalog.length > 0 ? selectedProvider : undefined,
           llmModel: providersCatalog.length > 0 ? selectedModel : undefined,
@@ -322,6 +356,7 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
         experienceLevel: activePlan.experience_level,
         totalRounds: roundsToRun,
         llmModel: providersCatalog.length > 0 ? selectedModel : null,
+        focusArea: cleanFocus ?? null,
         previousBestScore: activePlanBestScore,
       });
     } catch (caughtError) {
@@ -360,15 +395,23 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
         experienceLevel={activeSession.experienceLevel}
         totalRounds={activeSession.totalRounds}
         llmModel={activeSession.llmModel}
+        focusArea={activeSession.focusArea}
         previousBestScore={activeSession.previousBestScore}
         onPracticeAgain={() => {
           setActiveSession(null);
           setLaunchError('');
           setSavedRefreshKey((prev) => prev + 1);
         }}
+        onDrillWeakestArea={
+          activePlan
+            ? (target) => openPrefilledDrillPreview(activePlan, target, activePlanBestScore)
+            : undefined
+        }
         onLeave={() => {
           setActiveSession(null);
           setActivePlan(null);
+          setFocusArea('');
+          setStartRoundIndex(0);
           setLaunchError('');
           setSavedRefreshKey((prev) => prev + 1);
         }}
@@ -398,6 +441,14 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
           onDifficultyChange={setSelectedDifficulty}
           totalRounds={selectedRounds}
           onTotalRoundsChange={setSelectedRounds}
+          startRoundIndex={startRoundIndex}
+          onStartRoundIndexChange={setStartRoundIndex}
+          focusArea={focusArea}
+          onFocusAreaChange={setFocusArea}
+          onClearDrillFocus={() => {
+            setFocusArea('');
+            setStartRoundIndex(0);
+          }}
           providers={providersCatalog}
           selectedProvider={selectedProvider}
           selectedModel={selectedModel}
@@ -629,6 +680,9 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
         refreshKey={savedRefreshKey}
         activePlanId={activePlan?.id ?? null}
         onSelectPlan={handleSelectSavedPlan}
+        onDrillWeakestArea={(summary, target) =>
+          openPrefilledDrillPreview(summary.plan, target, summary.bestOverallScore)
+        }
       />
 
       <section className="proof-strip">

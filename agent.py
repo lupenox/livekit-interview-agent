@@ -64,6 +64,7 @@ from openai import AsyncOpenAI
 import beta_access
 import db
 from models import (
+    CategoryScores,
     DIFFICULTY_MODIFIERS,
     INTERVIEW_ROUNDS,
     LLM_PROVIDER_ALIASES,
@@ -292,6 +293,18 @@ def _parse_positive_int(value: object) -> Optional[int]:
     return None
 
 
+def _parse_non_negative_int(value: object) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned.isdigit():
+            return int(cleaned)
+    return None
+
+
 def _extract_session_config(room: object, participant: object = None) -> dict[str, Any]:
     """Read compact JWT metadata across priority order: participant -> remote_participants -> room.
 
@@ -362,6 +375,20 @@ def _extract_session_config(room: object, participant: object = None) -> dict[st
                     config["llmModel"] = cleaned_model
                     break
 
+        if "focusArea" not in config:
+            for alias in ("focusArea", "focus_area"):
+                focus_val = _clean_optional_str(parsed.get(alias))
+                if focus_val:
+                    config["focusArea"] = focus_val[:200]
+                    break
+
+        if "startRoundIndex" not in config:
+            for alias in ("startRoundIndex", "start_round_index"):
+                parsed_idx = _parse_non_negative_int(parsed.get(alias))
+                if parsed_idx is not None:
+                    config["startRoundIndex"] = parsed_idx
+                    break
+
     return config
 
 
@@ -371,13 +398,17 @@ def _extract_target_role(room: object, participant: object = None) -> Optional[s
 
 
 def _active_rounds(interview_ctx: "InterviewContext") -> list[RoundBlueprint]:
-    """Return playable rounds from `interview_ctx.plan`, trimmed to `max_rounds` when set."""
+    """Return playable rounds from `interview_ctx.plan`, sliced by `start_round_index` and `max_rounds`."""
     if interview_ctx.plan is None:
         return []
     playable = [round_bp for round_bp in interview_ctx.plan.rounds if round_bp.stages]
+    if not playable:
+        return []
+    start_idx = max(0, min(int(interview_ctx.start_round_index or 0), len(playable) - 1))
+    sliced = playable[start_idx:]
     if interview_ctx.max_rounds is not None and interview_ctx.max_rounds > 0:
-        return playable[: interview_ctx.max_rounds]
-    return playable
+        return sliced[: interview_ctx.max_rounds]
+    return sliced
 
 
 def _load_plan_from_db(plan_id: str, assignment: beta_access.Assignment | None = None) -> Optional[InterviewPlan]:
@@ -422,6 +453,7 @@ def _persist_completed_run(
     *,
     stage_summaries: list[dict[str, Any]] | None = None,
     rounds_completed: int | None = None,
+    rubric_version: str | None = None,
 ) -> None:
     """Save the completed scorecard, verbatim transcript, and stage summaries to SQLite."""
     conn = None
@@ -438,6 +470,7 @@ def _persist_completed_run(
             transcript=transcript,
             stage_summaries=stage_summaries,
             rounds_completed=rounds_completed,
+            rubric_version=rubric_version,
         )
         if updated is None:
             logger.warning("Interview run '%s' was not found in SQLite during completion.", run_id)
@@ -482,7 +515,9 @@ class InterviewContext:
     company: Optional[str] = None
     round_index: int = 0
     stage_index: int = 0
+    start_round_index: int = 0
     max_rounds: Optional[int] = None
+    focus_area: Optional[str] = None
     current_stage_title: str = ""
     transcript: list[dict[str, str]] = field(default_factory=list)
     verbatim_transcript: list[dict[str, Any]] = field(default_factory=list)
@@ -685,6 +720,13 @@ def _build_grading_messages(
         '{\n'
         '  "overall_score": <integer 0-100>,\n'
         '  "readiness_score": <integer 0-100>,\n'
+        '  "category_scores": {\n'
+        '    "technical_depth": <integer 0-100>,\n'
+        '    "ai_system_design": <integer 0-100>,\n'
+        '    "communication_structure": <integer 0-100>,\n'
+        '    "debugging_problem_solving": <integer 0-100>,\n'
+        '    "ownership_impact": <integer 0-100>\n'
+        '  },\n'
         '  "strengths": [<2 to 4 concise concrete strengths>],\n'
         '  "areas_to_improve": [<2 to 4 concrete technical or communication gaps>],\n'
         '  "next_steps": [<2 to 4 actionable next study or practice steps>]\n'
@@ -697,6 +739,8 @@ def _build_grading_messages(
         f"Experience Level: {interview_ctx.experience_level}",
         f"Difficulty Bar: {interview_ctx.difficulty}",
     ]
+    if interview_ctx.focus_area:
+        user_sections.append(f"Focused Drill Target: {interview_ctx.focus_area}")
 
     if interview_ctx.plan is not None:
         if interview_ctx.plan.market_requirements:
@@ -747,6 +791,34 @@ def _clean_str_list(value: Any) -> list[str]:
     return [cleaned for item in value if isinstance(item, str) and (cleaned := item.strip())]
 
 
+_CATEGORY_SCORE_ALIASES: dict[str, tuple[str, ...]] = {
+    "technical_depth": ("technical_depth", "Technical Depth"),
+    "ai_system_design": ("ai_system_design", "AI System Design & Trade-offs", "AI System Design"),
+    "communication_structure": ("communication_structure", "Communication & Structure"),
+    "debugging_problem_solving": ("debugging_problem_solving", "Debugging & Problem Solving"),
+    "ownership_impact": ("ownership_impact", "Ownership & Impact"),
+}
+
+
+def _parse_category_scores(raw: Any) -> Optional[dict[str, int]]:
+    if not isinstance(raw, dict) or not raw:
+        return None
+    normalized: dict[str, int] = {}
+    for canonical, aliases in _CATEGORY_SCORE_ALIASES.items():
+        value = None
+        for alias in aliases:
+            if alias in raw and raw[alias] is not None:
+                value = raw[alias]
+                break
+        if value is None:
+            return None
+        try:
+            normalized[canonical] = _clamp_score(value)
+        except (TypeError, ValueError):
+            return None
+    return normalized
+
+
 def _parse_scorecard_response(raw_text: str) -> InterviewScorecard:
     """Parse & validate an LLM JSON response into `InterviewScorecard` (with `json_repair`)."""
     cleaned = (raw_text or "").strip()
@@ -760,15 +832,18 @@ def _parse_scorecard_response(raw_text: str) -> InterviewScorecard:
     if not isinstance(parsed, dict):
         raise ValueError("Grading response is not a JSON object")
 
-    return InterviewScorecard.model_validate(
-        {
-            "overall_score": _clamp_score(parsed.get("overall_score", 0)),
-            "readiness_score": _clamp_score(parsed.get("readiness_score", 0)),
-            "strengths": _clean_str_list(parsed.get("strengths")),
-            "areas_to_improve": _clean_str_list(parsed.get("areas_to_improve")),
-            "next_steps": _clean_str_list(parsed.get("next_steps")),
-        }
-    )
+    payload: dict[str, Any] = {
+        "overall_score": _clamp_score(parsed.get("overall_score", 0)),
+        "readiness_score": _clamp_score(parsed.get("readiness_score", 0)),
+        "strengths": _clean_str_list(parsed.get("strengths")),
+        "areas_to_improve": _clean_str_list(parsed.get("areas_to_improve")),
+        "next_steps": _clean_str_list(parsed.get("next_steps")),
+    }
+    parsed_categories = _parse_category_scores(parsed.get("category_scores"))
+    if parsed_categories is not None:
+        payload["category_scores"] = parsed_categories
+
+    return InterviewScorecard.model_validate(payload)
 
 
 async def _grade_interview_transcript(
@@ -928,6 +1003,7 @@ async def _finalize_and_score_interview(
             assignment=interview_ctx.assignment,
             stage_summaries=list(interview_ctx.transcript),
             rounds_completed=rounds_completed,
+            rubric_version="v2" if scorecard.category_scores is not None else "v1",
         )
 
     interview_ctx.transition_to(InterviewStage.COMPLETED)
@@ -1083,6 +1159,13 @@ class DynamicInterviewStageAgent(BaseInterviewStageAgent):
 
         parts.append(difficulty_note)
 
+        if self.ctx.focus_area:
+            parts.append(
+                f"FOCUSED DRILL TARGET: The candidate explicitly requested targeted practice on "
+                f"'{self.ctx.focus_area}'. Prioritize probing this exact area with concrete scenarios, "
+                "follow-ups, and constructive pressure before advancing."
+            )
+
         if self.stage_bp.focus_topics:
             parts.append("Focus topics: " + "; ".join(self.stage_bp.focus_topics) + ".")
         if self.stage_bp.sample_questions:
@@ -1160,6 +1243,12 @@ class DynamicInterviewStageAgent(BaseInterviewStageAgent):
         prompt = f" {first_q}" if first_q else " Whenever you're ready, let's dive in."
 
         if self.round_index == 0 and self.stage_index == 0:
+            if self.ctx.focus_area:
+                return (
+                    f"Hello! Welcome to your focused drill for the {role} role{company_phrase}, "
+                    f"targeting {self.ctx.focus_area}. "
+                    f"We'll dive straight into {self.stage_bp.title}.{prompt}"
+                )
             if self.stage_bp.stage == InterviewStage.SELF_INTRO:
                 return (
                     f"Hello! Welcome to your mock interview for the {role} role{company_phrase}. "
@@ -1465,6 +1554,13 @@ async def _start_interview(ctx: JobContext, *, hosted: bool):
         or _clean_model_id(getattr(run_record, "llm_model", None))
         or _resolve_llm_model(effective_provider)
     )
+    effective_focus_area = (
+        session_config.get("focusArea")
+        or _clean_optional_str(getattr(run_record, "focus_area", None))
+    )
+    if effective_focus_area:
+        session_config["focusArea"] = effective_focus_area[:200]
+
     api_keys = _load_api_keys(effective_provider)
 
     interview_ctx = _build_interview_context(
@@ -1542,11 +1638,18 @@ def _build_interview_context(
     if plan is not None:
         playable_rounds = [round_bp for round_bp in plan.rounds if round_bp.stages]
         if playable_rounds:
+            raw_start_idx = session_config.get("startRoundIndex")
+            start_round_index = (
+                max(0, min(int(raw_start_idx), len(playable_rounds) - 1))
+                if raw_start_idx is not None
+                else 0
+            )
+            remaining_rounds = len(playable_rounds) - start_round_index
             requested_rounds = session_config.get("totalRounds")
             if requested_rounds is not None:
-                effective_rounds = max(1, min(requested_rounds, len(playable_rounds)))
+                effective_rounds = max(1, min(requested_rounds, remaining_rounds))
             else:
-                effective_rounds = max(1, min(plan.recommended_rounds, len(playable_rounds)))
+                effective_rounds = max(1, min(plan.recommended_rounds, remaining_rounds))
 
             return InterviewContext(
                 target_role=session_config.get("targetRole") or plan.role,
@@ -1564,7 +1667,9 @@ def _build_interview_context(
                 company=session_config.get("company") or plan.company,
                 round_index=0,
                 stage_index=0,
+                start_round_index=start_round_index,
                 max_rounds=effective_rounds,
+                focus_area=session_config.get("focusArea"),
                 api_keys=dict(api_keys),
             )
         if assignment:
@@ -1592,6 +1697,7 @@ def _build_interview_context(
         plan_id=plan_id,
         run_id=run_id,
         company=session_config.get("company"),
+        focus_area=session_config.get("focusArea"),
         api_keys=dict(api_keys),
     )
 

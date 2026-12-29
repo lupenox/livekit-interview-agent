@@ -63,11 +63,17 @@ Then open `http://localhost:3000`, sign in, activate your invitation, research o
 
 | Route | Role |
 | --- | --- |
-| `GET /api/plans` | List saved plans with attempt counts and best/latest scores |
+| `GET /api/providers` | List supported spoken-interview providers/models (`Groq`, `xAI Grok 4.7/4.6`, `Gemini 4 Neon/Carbon/Helium`) and boolean server key readiness (never secrets) |
+| `GET /api/plans` | List saved plans with attempt counts and best/latest scores for the signed-in member |
 | `POST /api/plans` | Research a new plan, or return a 14-day cached plan. Accepts JSON or multipart form data with an optional `.pdf` / `.txt` / `.md` résumé (10 MB max). Pass `forceRefresh: true` to skip the cache. |
-| `POST /api/token` | Verify the plan, create an `in_progress` run, and return a five-minute LiveKit token with compact metadata (`planId`, `runId`, role, difficulty, experience level, rounds, company) |
-| `GET /api/runs?runId=` | Fetch one run/scorecard. The post-interview screen polls this until grading finishes. |
-| `GET /api/runs?planId=` | List attempts for one saved plan |
+| `POST /api/token` | Verify plan & provider key availability, create an `in_progress` run (with selected model & optional drill focus), and return a five-minute mic-only LiveKit token (`canPublishData: false`) with compact metadata (`< 1 KiB`) |
+| `GET /api/runs?runId=` | Fetch one run/scorecard (including category sub-scores and verbatim transcript) for the signed-in member |
+| `GET /api/runs?planId=` | List attempts for one saved plan owned by the signed-in member |
+| `GET /api/stats` | Readiness & overall trends, weakest-skill tracker, difficulty/experience breakdowns, study streak, weekly sessions, and rounds completed |
+| `GET /api/history/export` | Download the signed-in member's plans, runs, and display alias as JSON (zero secrets or audio) |
+| `POST /api/history/import` | Validate and import a JSON history bundle into the signed-in member's DB using fresh server-generated UUIDs |
+| `GET /api/leaderboard` | Personal bests and segmented Weekly/All-Time local-first boards (1-round sprints vs. 4-round gauntlets; never audio or transcripts) |
+| `GET/PATCH /api/settings` | Read or update the signed-in member's optional local display alias |
 | `GET /api/credits` | Administrator-only provider quota health |
 
 `/api/plans` requires `.venv/bin/python` at the repository root. If that interpreter is missing, research fails with a clear server error.
@@ -96,6 +102,7 @@ The credits route currently reports Groq rate-limit headroom. It does not query 
 ```bash
 npm run lint
 npm run build
+npm run test:beta
 ```
 
 ## Architecture

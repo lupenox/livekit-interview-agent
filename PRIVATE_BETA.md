@@ -10,12 +10,12 @@ This branch adds an invitation gate to the web application. No Auth0 tenant, rea
 4. Install the dependencies in the README, including the root `.venv` and frontend `npm ci`. Run the CLI below once for your own address. This also initializes the private directory and registry.
 5. Run the frontend and the voice worker. Open the site and choose **Create account**. Use the approved email address. Confirm the verification email, then sign out and back in to refresh the session. Choose **Activate invitation**. Later visits use **Sign in**.
 
-| Setting | Local | Example production |
+| Setting | Local | Planned production (`mockmate.lupenox.dev`) |
 | --- | --- | --- |
-| APP_BASE_URL | `http://localhost:3000` | `https://mockmate.example.com` |
-| Allowed Callback URLs | `http://localhost:3000/auth/callback` | `https://mockmate.example.com/auth/callback` |
-| Allowed Logout URLs | `http://localhost:3000` | `https://mockmate.example.com` |
-| Allowed Web Origins | `http://localhost:3000` | `https://mockmate.example.com` |
+| APP_BASE_URL | `http://localhost:3000` | `https://mockmate.lupenox.dev` |
+| Allowed Callback URLs | `http://localhost:3000/auth/callback` | `https://mockmate.lupenox.dev/auth/callback` |
+| Allowed Logout URLs | `http://localhost:3000` | `https://mockmate.lupenox.dev` |
+| Allowed Web Origins | `http://localhost:3000` | `https://mockmate.lupenox.dev` |
 
 ## Admit or remove a tester
 
@@ -62,6 +62,28 @@ npm audit --omit=dev
 ```
 
 Before going live, use two disposable addresses and a third uninvited account in separate browsers. Confirm verification, activation, logout, re-login, privacy of both saved histories, and revocation. Start and complete a real short voice interview and confirm only its owner sees the resulting scorecard. Check classic mode, reconnection and provider limits. Restart both processes and verify the correct history survives.
+
+## Hosting preparation (`mockmate.lupenox.dev`)
+
+MockMate is prepared for single-host private beta hosting at **`https://mockmate.lupenox.dev`** (not yet deployed). Before pointing DNS or opening traffic:
+
+1. **Dedicated Linux host & private storage:**
+   - Provision one Linux host with a persistent volume (e.g., `/var/lib/mockmate/private-beta`, owned by a dedicated `mockmate` OS user with `chmod 0700` and `umask 077`).
+   - Set `MOCKMATE_PRIVATE_DIR=/var/lib/mockmate/private-beta` identically in both the Next.js service and the Python worker service.
+2. **Auth0 production tenant:**
+   - Create a dedicated production Regular Web Application (separate from local dev), enable Universal Login + database email verification, require MFA for admins, and configure the exact `https://mockmate.lupenox.dev` URLs in the table above (no wildcards).
+   - Generate a fresh 64-hex `AUTH0_SECRET` via `openssl rand -hex 32` directly in the host secret manager.
+3. **Environment variables:**
+   - **Next.js (`frontend` service env / `frontend/.env.local`):** `AUTH0_DOMAIN`, `AUTH0_CLIENT_ID`, `AUTH0_CLIENT_SECRET`, `AUTH0_SECRET`, `APP_BASE_URL=https://mockmate.lupenox.dev`, `MOCKMATE_PRIVATE_DIR`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `ELEVENLABS_API_KEY`, `DEEPGRAM_API_KEY`, `GROQ_API_KEY` (and optional `XAI_API_KEY`, `GEMINI_API_KEY`, `LLM_PROVIDER`, `GROQ_MODEL`, `GROK_MODEL`, `GEMINI_MODEL`).
+   - **Python worker & research subprocess (root `.env` / worker service env):** `MOCKMATE_PRIVATE_DIR`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `DEEPGRAM_API_KEY`, `ELEVENLABS_API_KEY`, `XAI_API_KEY` (required for plan research and Grok voice), `GROQ_API_KEY` (default voice provider), and optional `GEMINI_API_KEY` (required when selecting Gemini 4 Neon/Carbon/Helium in the UI).
+4. **Two long-running services on the same host (under `mockmate` user):**
+   - Frontend: `cd frontend && npm ci && npm run build && npm start` (bound to `127.0.0.1:3000` behind TLS reverse proxy).
+   - Worker: `.venv/bin/python agent.py start` at repository root (after `.venv/bin/python -m livekit.agents download-files`).
+5. **Reverse proxy (Caddy/Nginx):**
+   - Terminate TLS for `mockmate.lupenox.dev`, forward `Host`/`X-Forwarded-Proto` cleanly without caching `/`, `/auth/*`, or `/api/*`, enforce request body size limits (<= 15 MiB on `/api/plans`, <= 5 MiB on `/api/history/import`), and apply IP rate limiting.
+6. **Initialize owner invite & smoke-test privately:**
+   - Run `.venv/bin/python beta_access.py invite <your-email> --admin` as the `mockmate` service user before inviting testers.
+   - Verify sign-up, email verification, activation, model switching (Groq/Grok/Gemini), live stage progress bar, verbatim transcript + category scorecard, Drill Weakest Area, Stats export/import, Leaderboard isolation, and revocation using two disposable test accounts before opening to beta testers.
 
 ## When merging new features
 

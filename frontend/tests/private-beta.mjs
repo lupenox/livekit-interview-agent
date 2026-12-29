@@ -62,12 +62,13 @@ test('private beta with two isolated accounts', { timeout: 75000 }, async t => {
     return 'mockmateLocal=' + value;
   }
 
-  async function call(path, cookie, expected, data, site = origin) {
+  async function call(path, cookie, expected, data, site = origin, methodOverride) {
     const headers = { origin: site };
     if (cookie) headers.cookie = cookie;
     if (data !== undefined) headers['content-type'] = 'application/json';
     const result = await fetch(origin + path, {
-      headers, redirect: 'manual', method: data === undefined ? 'GET' : 'POST',
+      headers, redirect: 'manual',
+      method: methodOverride ?? (data === undefined ? 'GET' : 'POST'),
       body: data === undefined ? undefined : JSON.stringify(data),
     });
     assert.equal(result.status, expected, path + ' returned ' + result.status);
@@ -88,12 +89,14 @@ test('private beta with two isolated accounts', { timeout: 75000 }, async t => {
     const page = await (await call('/', null, 200)).text();
     assert.match(page, /\/auth\/login\?screen_hint=signup/);
     assert.doesNotMatch(page, /Build your interview plan/);
-    for (const path of [plans, runs, '/api/credits', '/api/providers', '/api/stats', '/api/history/export']) {
+    for (const path of [plans, runs, '/api/credits', '/api/providers', '/api/stats', '/api/history/export', '/api/leaderboard', '/api/settings']) {
       await call(path, null, 401);
       await call(path, outsider, 403);
     }
     for (const path of [plans, token, activate, '/api/history/import']) await call(path, null, 401, {});
     for (const path of [plans, token, '/api/history/import']) await call(path, outsider, 403, {});
+    await call('/api/settings', null, 401, { displayAlias: 'Anon' }, origin, 'PATCH');
+    await call('/api/settings', outsider, 403, { displayAlias: 'Outsider' }, origin, 'PATCH');
     await call('/auth/access-token', alice, 404);
     await call(activate, await user('alice', false), 403, {});
     await call(activate, alice, 403, {}, 'https://other.invalid');
@@ -293,6 +296,63 @@ conn.close()
     assert.equal(bobStatsAfter.completedSessions, 1);
   });
 
+  await t.test('personal bests, display alias, and private leaderboard isolate users and omit transcripts', async () => {
+    // Seed a 4-round grill_me gauntlet run in Alice's DB
+    py('-c', `
+import db, models, sys
+conn = db.connect(sys.argv[1])
+db.migrate(conn)
+r = db.create_run(conn, 'alice-plan', models.Difficulty.GRILL_ME, run_id='alice-gauntlet', total_rounds=4)
+db.complete_run(
+    conn,
+    r.id,
+    models.InterviewScorecard(overall_score=93, readiness_score=91, strengths=['Solid scale math']),
+    transcript_summary='Secret gauntlet summary.',
+    transcript=[{'role': 'user', 'text': 'Ultra secret gauntlet transcript.', 'timestamp': '2026-12-28T11:00:00.000Z', 'round_index': 1, 'stage': 'self_introduction', 'stage_title': 'Intro'}],
+    rounds_completed=4,
+    rubric_version='v2',
+)
+conn.close()
+`, join(dir, key('alice'), 'interviews.db'));
+
+    // Cross-origin PATCH rejected; owner PATCH succeeds
+    await call('/api/settings', alice, 403, { displayAlias: 'EvilOrigin' }, 'https://other.invalid', 'PATCH');
+    const savedAlias = await (await call('/api/settings', alice, 200, { displayAlias: 'AliceWolf' }, origin, 'PATCH')).json();
+    assert.equal(savedAlias.displayAlias, 'AliceWolf');
+
+    // Bob's settings and leaderboard never see Alice's alias or 4-round gauntlet
+    const bobAlias = await (await call('/api/settings', bob, 200)).json();
+    assert.equal(bobAlias.displayAlias, '');
+
+    // Separate 1-round sprints from 4-round gauntlets
+    const sprints = await (await call('/api/leaderboard?period=all_time&roundBucket=sprint_1', alice, 200)).json();
+    assert.equal(sprints.displayAlias, 'AliceWolf');
+    assert.equal(sprints.entries.length, 1);
+    assert.equal(sprints.entries[0].roundBucket, 'sprint_1');
+    assert.equal(sprints.entries[0].overallScore, 88);
+
+    const gauntlets = await (await call('/api/leaderboard?period=all_time&roundBucket=gauntlet_4', alice, 200)).json();
+    assert.equal(gauntlets.entries.length, 1);
+    assert.equal(gauntlets.entries[0].roundBucket, 'gauntlet_4');
+    assert.equal(gauntlets.entries[0].overallScore, 93);
+    assert.equal(gauntlets.personalBests.bestGrillMe.overallScore, 93);
+    assert.equal(gauntlets.personalBests.bestOneRoundSprint.overallScore, 88);
+    assert.equal(gauntlets.personalBests.bestFourRoundGauntlet.overallScore, 93);
+
+    // Privacy check: leaderboard never contains transcripts, summaries, audio, or email
+    const rawBoard = JSON.stringify(gauntlets);
+    assert.ok(!rawBoard.includes('Ultra secret gauntlet transcript'));
+    assert.ok(!rawBoard.includes('Secret gauntlet summary'));
+    assert.ok(!rawBoard.includes('transcript'));
+    assert.ok(!rawBoard.includes('audio'));
+    assert.ok(!rawBoard.includes('@example.invalid'));
+
+    // Bob's 4-round gauntlet board is empty and never sees AliceWolf
+    const bobGauntlets = await (await call('/api/leaderboard?period=all_time&roundBucket=gauntlet_4', bob, 200)).json();
+    assert.equal(bobGauntlets.entries.length, 0);
+    assert.ok(!JSON.stringify(bobGauntlets).includes('AliceWolf'));
+  });
+
   await t.test('rate limits and revocation apply to existing sessions', async () => {
     registry.prepare('UPDATE usage SET attempts=12 WHERE member_id=? AND operation=?').run(key('alice'), 'room');
     await call(token, alice, 429, {});
@@ -304,6 +364,9 @@ conn.close()
     await call('/api/stats', alice, 403);
     await call('/api/history/export', alice, 403);
     await call('/api/history/import', alice, 403, { schemaVersion: 1, plans: [], runs: [] });
+    await call('/api/leaderboard', alice, 403);
+    await call('/api/settings', alice, 403);
+    await call('/api/settings', alice, 403, { displayAlias: 'Blocked' }, origin, 'PATCH');
     await call(token, alice, 403, {});
     assert.equal(registry.prepare('SELECT 1 FROM rooms WHERE room=?').get(first.roomName), undefined);
     await call(runs, bob, 200);

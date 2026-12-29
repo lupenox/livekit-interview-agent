@@ -298,6 +298,59 @@ export type HistoryImportResult = {
   updatedSettings: boolean;
 };
 
+// ── Phase 5 Personal Bests & Private Leaderboard Types ───────────────────────
+
+export type LeaderboardPeriod = 'weekly' | 'all_time';
+
+export type RoundBucket = 'all' | 'sprint_1' | 'loop_2_3' | 'gauntlet_4';
+
+export type ConcreteRoundBucket = Exclude<RoundBucket, 'all'>;
+
+export type LeaderboardEntry = {
+  rank: number;
+  runId: string;
+  alias: string;
+  role: string;
+  company: string | null;
+  difficulty: Difficulty;
+  experienceLevel: ExperienceLevel;
+  roundCount: number;
+  roundBucket: ConcreteRoundBucket;
+  overallScore: number;
+  readinessScore: number;
+  rubricVersion: string;
+  completedAt: string;
+  badges: string[];
+};
+
+export type PersonalBestBucketRecord = {
+  difficulty: Difficulty;
+  experienceLevel: ExperienceLevel;
+  roundBucket: ConcreteRoundBucket;
+  bestOverall: number;
+  bestReadiness: number;
+  attempts: number;
+};
+
+export type PersonalBestsSummary = {
+  highestOverall: LeaderboardEntry | null;
+  bestGrillMe: LeaderboardEntry | null;
+  bestFourRoundGauntlet: LeaderboardEntry | null;
+  bestOneRoundSprint: LeaderboardEntry | null;
+  longestStreakDays: number;
+  byBucket: PersonalBestBucketRecord[];
+};
+
+export type LeaderboardResponse = {
+  scope: 'private_local';
+  period: LeaderboardPeriod;
+  roundBucket: RoundBucket;
+  displayAlias: string;
+  personalBests: PersonalBestsSummary;
+  entries: LeaderboardEntry[];
+  communitySyncAvailable: false;
+};
+
 // ── UI Display Metadata Helpers ──────────────────────────────────────────────
 
 export const DIFFICULTY_LEVELS: readonly Difficulty[] = [

@@ -26,6 +26,7 @@ import {
   EXPERIENCE_LEVELS,
   type CategoryScoreKey,
   type CategoryScores,
+  type ConcreteRoundBucket,
   type Difficulty,
   type ExperienceLevel,
   type HistoryExportBundle,
@@ -36,6 +37,11 @@ import {
   type InterviewRunRecord,
   type InterviewScorecard,
   type InterviewStage,
+  type LeaderboardEntry,
+  type LeaderboardPeriod,
+  type LeaderboardResponse,
+  type PersonalBestBucketRecord,
+  type RoundBucket,
   type RunStatus,
   type ScoreSliceBreakdown,
   type StageSummaryNote,
@@ -485,6 +491,224 @@ export function setLocalSetting(member: Member, key: string, value: string): voi
         updated_at = excluded.updated_at
       `,
     ).run(key, value, now);
+  });
+}
+
+export function deleteLocalSetting(member: Member, key: string): void {
+  withDatabase(member, (db) => {
+    db.prepare('DELETE FROM local_settings WHERE key = ?').run(key);
+  });
+}
+
+// ── Phase 5 Private Leaderboard & Personal Bests ─────────────────────────────
+// TODO(community-leaderboard): To ship an opt-in cross-member community board later,
+// migrate from single-host per-member SQLite to a managed database with explicit user
+// opt-in consent, server-verified aggregate score publishing, and zero audio/transcripts.
+
+type LeaderboardQueryRow = {
+  id: string;
+  difficulty: string;
+  overall_score: number | null;
+  readiness_score: number | null;
+  total_rounds: number | null;
+  rounds_completed: number | null;
+  rubric_version: string | null;
+  started_at: string;
+  completed_at: string | null;
+  plan_role: string;
+  plan_company: string | null;
+  plan_experience_level: string;
+};
+
+function classifyRoundBucket(rounds: number): ConcreteRoundBucket {
+  if (rounds >= 4) return 'gauntlet_4';
+  if (rounds <= 1) return 'sprint_1';
+  return 'loop_2_3';
+}
+
+function buildEntryBadges(
+  difficulty: Difficulty,
+  roundBucket: ConcreteRoundBucket,
+  overallScore: number,
+): string[] {
+  const badges: string[] = [];
+  if (difficulty === 'grill_me' && overallScore >= 60) badges.push('Survived Grill Me');
+  if (roundBucket === 'gauntlet_4') badges.push('4-Round Gauntlet');
+  if (roundBucket === 'sprint_1') badges.push('1-Round Sprint');
+  if (overallScore >= 90) badges.push('90+ High Bar');
+  return badges;
+}
+
+function pickBestEntry(entries: LeaderboardEntry[]): LeaderboardEntry | null {
+  if (entries.length === 0) return null;
+  return entries.reduce((best, candidate) => {
+    if (candidate.overallScore !== best.overallScore) {
+      return candidate.overallScore > best.overallScore ? candidate : best;
+    }
+    if (candidate.readinessScore !== best.readinessScore) {
+      return candidate.readinessScore > best.readinessScore ? candidate : best;
+    }
+    return candidate.completedAt > best.completedAt ? candidate : best;
+  });
+}
+
+export type LeaderboardFilters = {
+  period?: LeaderboardPeriod;
+  difficulty?: Difficulty | 'all';
+  experienceLevel?: ExperienceLevel | 'all';
+  roundBucket?: RoundBucket;
+};
+
+export function getPrivateLeaderboard(
+  member: Member,
+  filters: LeaderboardFilters = {},
+): LeaderboardResponse {
+  const period: LeaderboardPeriod = filters.period === 'weekly' ? 'weekly' : 'all_time';
+  const roundBucket: RoundBucket =
+    filters.roundBucket === 'sprint_1' ||
+    filters.roundBucket === 'loop_2_3' ||
+    filters.roundBucket === 'gauntlet_4'
+      ? filters.roundBucket
+      : 'all';
+  const difficultyFilter =
+    filters.difficulty && filters.difficulty !== 'all' ? filters.difficulty : null;
+  const levelFilter =
+    filters.experienceLevel && filters.experienceLevel !== 'all' ? filters.experienceLevel : null;
+
+  return withDatabase(member, (db) => {
+    // Privacy guardrail: query ONLY aggregate score metadata; never select audio or transcripts.
+    const rows = db
+      .prepare(
+        `
+        SELECT
+          r.id,
+          r.difficulty,
+          r.overall_score,
+          r.readiness_score,
+          r.total_rounds,
+          r.rounds_completed,
+          r.rubric_version,
+          r.started_at,
+          r.completed_at,
+          p.role AS plan_role,
+          p.company AS plan_company,
+          p.experience_level AS plan_experience_level
+        FROM interview_runs r
+        JOIN interview_plans p ON p.id = r.plan_id
+        WHERE r.status = 'completed'
+          AND r.overall_score IS NOT NULL
+        ORDER BY r.overall_score DESC, COALESCE(r.readiness_score, 0) DESC,
+                 COALESCE(r.completed_at, r.started_at) DESC
+        `,
+      )
+      .all() as LeaderboardQueryRow[];
+
+    const aliasRow = db
+      .prepare('SELECT value FROM local_settings WHERE key = ?')
+      .get('display_alias') as { value: string } | undefined;
+    const displayAlias = aliasRow?.value?.trim() || 'You';
+
+    const activeDays = new Set<string>();
+    const allEntries: LeaderboardEntry[] = [];
+
+    for (const row of rows) {
+      const overallScore = clampScoreInt(row.overall_score);
+      const readinessScore = clampScoreInt(row.readiness_score ?? row.overall_score);
+      const difficulty = (
+        VALID_DIFFICULTIES.has(row.difficulty) ? row.difficulty : 'medium'
+      ) as Difficulty;
+      const experienceLevel = (
+        VALID_EXPERIENCE_LEVELS.has(row.plan_experience_level)
+          ? row.plan_experience_level
+          : 'entry_level'
+      ) as ExperienceLevel;
+      const roundCount = Math.max(
+        1,
+        Math.min(
+          4,
+          Number(row.rounds_completed && row.rounds_completed > 0 ? row.rounds_completed : row.total_rounds ?? 1) || 1,
+        ),
+      );
+      const bucket = classifyRoundBucket(roundCount);
+      const completedAt = String(row.completed_at ?? row.started_at);
+      const dayKey = utcDateKey(completedAt);
+      if (dayKey) activeDays.add(dayKey);
+
+      allEntries.push({
+        rank: 0,
+        runId: String(row.id),
+        alias: displayAlias,
+        role: String(row.plan_role),
+        company: row.plan_company ? String(row.plan_company) : null,
+        difficulty,
+        experienceLevel,
+        roundCount,
+        roundBucket: bucket,
+        overallScore,
+        readinessScore,
+        rubricVersion: String(row.rubric_version || 'v1'),
+        completedAt,
+        badges: buildEntryBadges(difficulty, bucket, overallScore),
+      });
+    }
+
+    const streaks = computeStudyStreaks(activeDays);
+    const bucketRecords = new Map<string, PersonalBestBucketRecord>();
+    for (const entry of allEntries) {
+      const key = `${entry.difficulty}:${entry.experienceLevel}:${entry.roundBucket}`;
+      const existing = bucketRecords.get(key);
+      if (existing) {
+        existing.bestOverall = Math.max(existing.bestOverall, entry.overallScore);
+        existing.bestReadiness = Math.max(existing.bestReadiness, entry.readinessScore);
+        existing.attempts += 1;
+      } else {
+        bucketRecords.set(key, {
+          difficulty: entry.difficulty,
+          experienceLevel: entry.experienceLevel,
+          roundBucket: entry.roundBucket,
+          bestOverall: entry.overallScore,
+          bestReadiness: entry.readinessScore,
+          attempts: 1,
+        });
+      }
+    }
+
+    const personalBests = {
+      highestOverall: pickBestEntry(allEntries),
+      bestGrillMe: pickBestEntry(allEntries.filter((e) => e.difficulty === 'grill_me')),
+      bestFourRoundGauntlet: pickBestEntry(
+        allEntries.filter((e) => e.roundBucket === 'gauntlet_4'),
+      ),
+      bestOneRoundSprint: pickBestEntry(allEntries.filter((e) => e.roundBucket === 'sprint_1')),
+      longestStreakDays: streaks.longest,
+      byBucket: Array.from(bucketRecords.values()).sort(
+        (a, b) => b.bestOverall - a.bestOverall || b.attempts - a.attempts,
+      ),
+    };
+
+    const weekCutoffMs = Date.now() - 7 * 86_400_000;
+    const filtered = allEntries
+      .filter((entry) => {
+        if (period === 'weekly') {
+          const ts = Date.parse(entry.completedAt);
+          if (!Number.isFinite(ts) || ts < weekCutoffMs) return false;
+        }
+        if (roundBucket !== 'all' && entry.roundBucket !== roundBucket) return false;
+        if (difficultyFilter && entry.difficulty !== difficultyFilter) return false;
+        if (levelFilter && entry.experienceLevel !== levelFilter) return false;
+        return true;
+      })
+      .map((entry, idx) => ({ ...entry, rank: idx + 1 }));
+
+    return {
+      scope: 'private_local',
+      period,
+      roundBucket,
+      displayAlias,
+      personalBests,
+      entries: filtered,
+      communitySyncAvailable: false,
+    };
   });
 }
 

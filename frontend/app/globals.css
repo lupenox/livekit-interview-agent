@@ -1269,6 +1269,83 @@ a { color: inherit; }
   font-size: .86rem;
 }
 
+/* ── Phase 5 Personal Bests & Leaderboard ────────────────────────────────── */
+
+.alias-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.alias-bar-copy { display: grid; gap: 4px; }
+.alias-bar-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.alias-bar-controls input,
+.leaderboard-select {
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: rgba(6, 9, 16, 0.85);
+  color: var(--text);
+  padding: 9px 12px;
+  font-size: .86rem;
+}
+.alias-bar-controls input { min-width: 220px; }
+
+.leaderboard-controls { display: grid; gap: 12px; }
+.leaderboard-filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.leaderboard-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.leaderboard-row {
+  display: grid;
+  grid-template-columns: 64px 1fr auto;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.025);
+}
+.leaderboard-rank {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent-2);
+  font-size: .95rem;
+}
+.leaderboard-entry-main { display: grid; gap: 8px; }
+.leaderboard-entry-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: .95rem;
+}
+.leaderboard-entry-scores {
+  display: grid;
+  justify-items: end;
+  gap: 2px;
+  font-size: .82rem;
+  color: var(--muted);
+}
+.leaderboard-entry-scores strong { font-size: 1.15rem; }
+
+.bucket-records-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+}
+.bucket-record-card {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 14px;
+  background: rgba(255, 255, 255, 0.025);
+  display: grid;
+  gap: 8px;
+}
+.bucket-record-meta { font-size: .82rem; color: var(--muted); font-weight: 600; }
+.bucket-record-score { display: grid; gap: 2px; }
+.bucket-record-score strong { font-size: 1.05rem; }
+.bucket-record-score small { font-size: .78rem; color: var(--muted); }
+
 /* ── Animations & Responsive Rules ───────────────────────────────────────── */
 
 @keyframes pulse { 50% { transform: scale(1.04); box-shadow: 0 0 110px rgba(139,124,255,.32); } }
@@ -1279,10 +1356,13 @@ a { color: inherit; }
   .hero-copy { padding-top: 0; }
   .controls-grid, .insights-two-col, .scorecard-feedback-grid, .model-selector-row, .category-bars-grid, .drill-focus-controls { grid-template-columns: 1fr; }
   .stats-kpi-grid { grid-template-columns: repeat(2, 1fr); }
+  .bucket-records-grid { grid-template-columns: repeat(2, 1fr); }
   .launch-bar { grid-template-columns: 1fr; }
 }
 @media (max-width: 680px) {
-  .form-row-two, .scorecard-scores-grid { grid-template-columns: 1fr; }
+  .form-row-two, .scorecard-scores-grid, .bucket-records-grid { grid-template-columns: 1fr; }
+  .leaderboard-row { grid-template-columns: 1fr; }
+  .leaderboard-entry-scores { justify-items: start; }
   .level-selector-grid { grid-template-columns: repeat(2, 1fr); }
   .interview-header { flex-direction: column; align-items: stretch; }
   .interview-header-actions { justify-content: space-between; }

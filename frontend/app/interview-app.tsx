@@ -38,11 +38,13 @@ import {
   Mic2,
   Search,
   Sparkles,
+  Trophy,
   Upload,
   X,
 } from 'lucide-react';
 
 import { InterviewRoom } from '@/components/interview-room';
+import { Leaderboard } from '@/components/leaderboard';
 import { PlanPreview } from '@/components/plan-preview';
 import { SavedInterviews } from '@/components/saved-interviews';
 import { StatsDashboard } from '@/components/stats-dashboard';
@@ -139,7 +141,7 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
   const [researchError, setResearchError] = useState('');
   const [launchError, setLaunchError] = useState('');
   const [savedRefreshKey, setSavedRefreshKey] = useState(0);
-  const [activeTab, setActiveTab] = useState<'planner' | 'stats'>('planner');
+  const [activeTab, setActiveTab] = useState<'planner' | 'stats' | 'leaderboard'>('planner');
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
 
   // ── Research API Call (Fresh or Force-Refreshed) ──
@@ -454,6 +456,16 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
             <BarChart3 size={15} />
             <span>Stats</span>
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'leaderboard'}
+            className={`nav-tab-button ${activeTab === 'leaderboard' ? 'nav-tab-active' : ''}`}
+            onClick={() => setActiveTab('leaderboard')}
+          >
+            <Trophy size={15} />
+            <span>Leaderboard</span>
+          </button>
         </div>
 
         <a href="/auth/logout" className="prototype-pill">Sign out</a>
@@ -464,6 +476,8 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
           refreshKey={savedRefreshKey}
           onHistoryImported={() => setSavedRefreshKey((prev) => prev + 1)}
         />
+      ) : activeTab === 'leaderboard' ? (
+        <Leaderboard refreshKey={savedRefreshKey} />
       ) : activePlan ? (
         <PlanPreview
           plan={activePlan}

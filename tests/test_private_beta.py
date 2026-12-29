@@ -65,10 +65,39 @@ class HostedAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(session.record)
         self.assertEqual(candidate.assignment.db_path, self.private)
         self.assertEqual(candidate.plan.id, "plan")
-        self.worker._persist_completed_run("run", models.InterviewScorecard(overall_score=85),
-                                           "sample", [], assignment=candidate.assignment)
+        sample_turns = [
+            {
+                "role": "assistant",
+                "text": "Explain your retrieval pipeline.",
+                "timestamp": "2026-12-28T00:00:00.000Z",
+                "round_index": 1,
+                "stage": "self_introduction",
+                "stage_title": "Self Introduction",
+            },
+            {
+                "role": "user",
+                "text": "I used hybrid BM25 plus embeddings.",
+                "timestamp": "2026-12-28T00:00:12.000Z",
+                "round_index": 1,
+                "stage": "self_introduction",
+                "stage_title": "Self Introduction",
+            },
+        ]
+        self.worker._persist_completed_run(
+            "run",
+            models.InterviewScorecard(overall_score=85),
+            "sample",
+            sample_turns,
+            assignment=candidate.assignment,
+            stage_summaries=[{"round_index": 1, "stage": "self_introduction", "summary": "sample"}],
+            rounds_completed=1,
+        )
         with closing(db.connect(self.private)) as conn:
-            self.assertEqual(db.get_run(conn, "run").scorecard.overall_score, 85)
+            saved = db.get_run(conn, "run")
+            self.assertEqual(saved.scorecard.overall_score, 85)
+            self.assertEqual(len(saved.transcript), 2)
+            self.assertEqual(saved.transcript[1].text, "I used hybrid BM25 plus embeddings.")
+            self.assertEqual(len(saved.stage_summaries), 1)
         self.assertFalse((self.root / "legacy.db").exists())
 
     async def test_bad_room_participant_or_pair_never_starts_session(self):

@@ -1582,6 +1582,116 @@ class DynamicInterviewRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(published[2][0]["stage_title"], "Transformer & Eval Mechanics")
         self.assertEqual(published[-1][0]["status"], "completed")
 
+    async def test_verbatim_transcript_capture_grades_and_persists_without_audio(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "transcript.db"
+            plan = _make_sample_plan(plan_id="plan-tx-1", recommended_rounds=1)
+            plan.rounds = [
+                models.RoundBlueprint(
+                    round_type=models.InterviewRound.INTRO,
+                    title="Intro Round",
+                    rationale="Test transcript capture",
+                    stages=[plan.rounds[0].stages[0]],
+                )
+            ]
+            conn = db.connect(db_path)
+            try:
+                db.migrate(conn)
+                db.save_plan(conn, plan)
+                run = db.create_run(conn, plan.id, models.Difficulty.MEDIUM, run_id="run-tx-1")
+            finally:
+                conn.close()
+
+            listeners: dict[str, list] = {}
+
+            def fake_on(event_name, callback):
+                listeners.setdefault(event_name, []).append(callback)
+
+            session = types.SimpleNamespace(on=fake_on, say=AsyncMock())
+            interview_ctx = self.agent.InterviewContext(
+                target_role=plan.role,
+                company=plan.company,
+                difficulty=self.agent.Difficulty.MEDIUM,
+                llm_provider=self.agent.LLMProvider.GROQ,
+                plan=plan,
+                plan_id=plan.id,
+                run_id=run.id,
+                max_rounds=1,
+                api_keys={"llm": "groq-test-key"},
+            )
+            stage_agent = self.agent.DynamicInterviewStageAgent(interview_ctx)
+            stage_agent.session = session
+            self.agent._attach_transcript_listeners(session, interview_ctx)
+
+            # Simulate LiveKit conversation_item_added events (user + assistant + ignored handoff)
+            cb = listeners["conversation_item_added"][0]
+            cb(
+                types.SimpleNamespace(
+                    item=types.SimpleNamespace(
+                        role="assistant",
+                        text_content=lambda: "Walk me through your hybrid RAG architecture.",
+                    )
+                )
+            )
+            cb(
+                types.SimpleNamespace(
+                    item=types.SimpleNamespace(
+                        role="user",
+                        text_content="We combined BM25 with cosine dense retrieval and cut p95 to 180ms.",
+                    )
+                )
+            )
+            # Non-dialogue event ignored
+            cb(types.SimpleNamespace(item=types.SimpleNamespace(role="system", text_content="ignored")))
+
+            self.assertEqual(len(interview_ctx.verbatim_transcript), 2)
+
+            fake_scorecard = json.dumps(
+                {
+                    "overall_score": 89,
+                    "readiness_score": 87,
+                    "strengths": ["Concrete latency metrics"],
+                    "areas_to_improve": ["Discuss index refresh strategy"],
+                    "next_steps": ["Drill retrieval failure modes"],
+                }
+            )
+            fake_client = _make_fake_openai_client(response_text=fake_scorecard)
+
+            with (
+                patch.dict(os.environ, {"INTERVIEW_DB_PATH": str(db_path)}, clear=True),
+                patch.object(self.agent, "AsyncOpenAI", return_value=fake_client),
+            ):
+                await stage_agent.advance_stage(
+                    _RunContext(),
+                    candidate_summary="Strong RAG explanation with latency numbers.",
+                )
+
+            # Grading prompt received the verbatim candidate transcript AND stage summaries
+            sent_messages = fake_client.recorded_calls[0]["messages"]
+            self.assertIn("Verbatim Interview Transcript:", sent_messages[1]["content"])
+            self.assertIn("cut p95 to 180ms", sent_messages[1]["content"])
+            self.assertIn("Stage Notes & Candidate Summaries:", sent_messages[1]["content"])
+
+            conn = db.connect(db_path)
+            try:
+                saved = db.get_run(conn, run.id)
+                raw_row = conn.execute(
+                    "SELECT transcript_json, stage_summaries_json FROM interview_runs WHERE id = ?",
+                    (run.id,),
+                ).fetchone()
+            finally:
+                conn.close()
+
+            assert saved is not None
+            self.assertEqual(len(saved.transcript), 2)
+            self.assertEqual(saved.transcript[0].role, "assistant")
+            self.assertIn("180ms", saved.transcript[1].text)
+            self.assertEqual(saved.transcript[1].stage_title, "Self Introduction")
+            self.assertEqual(len(saved.stage_summaries), 1)
+            self.assertIn("Strong RAG explanation", saved.transcript_summary)
+            # No audio keys persisted
+            self.assertNotIn("audio", raw_row["transcript_json"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

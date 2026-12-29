@@ -188,6 +188,34 @@ class InterviewPlan(BaseModel):
     expires_at: str
 
 
+class TranscriptTurn(BaseModel):
+    """Single verbatim text turn spoken during a voice interview (never audio)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"]
+    text: str
+    timestamp: str = ""
+    round_index: int = Field(default=1, ge=1)
+    stage: str = ""
+    stage_title: str = ""
+
+
+class StageSummaryNote(BaseModel):
+    """Structured per-stage interviewer summary note recorded on stage transition."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    round_index: int = Field(default=1, ge=1)
+    round_title: str = ""
+    round_type: str = ""
+    stage_index: int = Field(default=1, ge=1)
+    stage: str = ""
+    stage_title: str = ""
+    ended_by: str = ""
+    summary: str = ""
+
+
 class InterviewRunRecord(BaseModel):
     """Single practice attempt tied to an InterviewPlan."""
 
@@ -199,6 +227,8 @@ class InterviewRunRecord(BaseModel):
     status: Literal["in_progress", "completed", "abandoned"]
     scorecard: InterviewScorecard | None = None
     transcript_summary: str = ""
+    transcript: list[TranscriptTurn] = Field(default_factory=list)
+    stage_summaries: list[StageSummaryNote] = Field(default_factory=list)
     started_at: str
     completed_at: str | None = None
     llm_provider: str | None = None
@@ -224,4 +254,6 @@ __all__ = [
     "ResearchedInterviewPlan",
     "RoundBlueprint",
     "StageBlueprint",
+    "StageSummaryNote",
+    "TranscriptTurn",
 ]

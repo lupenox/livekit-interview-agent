@@ -183,12 +183,34 @@ assert room.directory.name == sys.argv[5] and room.active()
 `, first.roomName, claims.sub, 'alice-plan', first.runId, key('alice'));
   });
 
-  await t.test('a second user cannot read the run, even with the exact ID', async () => {
+  await t.test('a second user cannot read the run or transcript, even with the exact ID', async () => {
+    py('-c', `
+import db, models, sys
+conn = db.connect(sys.argv[1])
+db.migrate(conn)
+db.complete_run(
+    conn,
+    sys.argv[2],
+    models.InterviewScorecard(overall_score=88, readiness_score=85, strengths=["Clear RAG design"], areas_to_improve=["Latency math"], next_steps=["Drill p99 budgets"]),
+    transcript_summary="Strong intro.",
+    transcript=[
+        {"role": "assistant", "text": "Walk me through your project.", "timestamp": "2026-12-28T10:00:00.000Z", "round_index": 1, "stage": "self_introduction", "stage_title": "Self Introduction"},
+        {"role": "user", "text": "Alice private verbatim answer.", "timestamp": "2026-12-28T10:00:10.000Z", "round_index": 1, "stage": "self_introduction", "stage_title": "Self Introduction"},
+    ],
+    stage_summaries=[{"round_index": 1, "stage": "self_introduction", "summary": "Strong intro."}],
+    rounds_completed=1,
+)
+conn.close()
+`, join(dir, key('alice'), 'interviews.db'), first.runId);
+
     const detail = runs + '?runId=' + first.runId;
     const result = await (await call(detail, alice, 200)).json();
     assert.equal(result.run.plan_id, 'alice-plan');
     assert.equal(result.run.llm_provider, 'grok');
     assert.equal(result.run.llm_model, 'grok-4.6');
+    assert.equal(result.run.transcript.length, 2);
+    assert.equal(result.run.transcript[1].text, 'Alice private verbatim answer.');
+    assert.equal(result.run.stage_summaries.length, 1);
     await call(detail, bob, 404);
     await call(runs + '?planId=alice-plan', bob, 404);
     await call(detail + '&planId=bob-plan', alice, 404);

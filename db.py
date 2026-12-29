@@ -22,6 +22,8 @@ from models import (
     InterviewPlan,
     InterviewRunRecord,
     InterviewScorecard,
+    StageSummaryNote,
+    TranscriptTurn,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -352,6 +354,87 @@ def _row_value(row: sqlite3.Row, key: str, default: Any = None) -> Any:
         return default
 
 
+def _coerce_positive_int(value: Any, default: int = 1) -> int:
+    try:
+        parsed = int(value)
+        return parsed if parsed >= 1 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_transcript_and_stage_notes(
+    transcript_raw: str | None,
+    stage_summaries_raw: str | None,
+) -> tuple[list[TranscriptTurn], list[StageSummaryNote]]:
+    """Parse verbatim `transcript_json` and `stage_summaries_json` safely, handling legacy rows."""
+    turns: list[TranscriptTurn] = []
+    legacy_notes: list[StageSummaryNote] = []
+
+    if transcript_raw:
+        try:
+            decoded = json.loads(transcript_raw)
+        except ValueError:
+            decoded = []
+        if isinstance(decoded, list):
+            for entry in decoded:
+                if not isinstance(entry, dict):
+                    continue
+                role = entry.get("role")
+                text = entry.get("text")
+                if role in ("user", "assistant") and isinstance(text, str) and text.strip():
+                    turns.append(
+                        TranscriptTurn(
+                            role=role,
+                            text=text.strip(),
+                            timestamp=str(entry.get("timestamp") or ""),
+                            round_index=_coerce_positive_int(entry.get("round_index"), 1),
+                            stage=str(entry.get("stage") or ""),
+                            stage_title=str(entry.get("stage_title") or ""),
+                        )
+                    )
+                elif "summary" in entry or "stage" in entry:
+                    legacy_notes.append(
+                        StageSummaryNote(
+                            round_index=_coerce_positive_int(entry.get("round_index"), 1),
+                            round_title=str(entry.get("round_title") or ""),
+                            round_type=str(entry.get("round_type") or ""),
+                            stage_index=_coerce_positive_int(entry.get("stage_index"), 1),
+                            stage=str(entry.get("stage") or ""),
+                            stage_title=str(entry.get("stage_title") or ""),
+                            ended_by=str(entry.get("ended_by") or ""),
+                            summary=str(entry.get("summary") or ""),
+                        )
+                    )
+
+    stage_notes: list[StageSummaryNote] = []
+    if stage_summaries_raw:
+        try:
+            decoded_notes = json.loads(stage_summaries_raw)
+        except ValueError:
+            decoded_notes = []
+        if isinstance(decoded_notes, list):
+            for entry in decoded_notes:
+                if not isinstance(entry, dict):
+                    continue
+                stage_notes.append(
+                    StageSummaryNote(
+                        round_index=_coerce_positive_int(entry.get("round_index"), 1),
+                        round_title=str(entry.get("round_title") or ""),
+                        round_type=str(entry.get("round_type") or ""),
+                        stage_index=_coerce_positive_int(entry.get("stage_index"), 1),
+                        stage=str(entry.get("stage") or ""),
+                        stage_title=str(entry.get("stage_title") or ""),
+                        ended_by=str(entry.get("ended_by") or ""),
+                        summary=str(entry.get("summary") or ""),
+                    )
+                )
+
+    if not stage_notes and legacy_notes:
+        stage_notes = legacy_notes
+
+    return turns, stage_notes
+
+
 def _row_to_run_record(row: sqlite3.Row) -> InterviewRunRecord:
     scorecard_raw = row["scorecard_json"]
     scorecard = (
@@ -363,6 +446,10 @@ def _row_to_run_record(row: sqlite3.Row) -> InterviewRunRecord:
     total_rounds = max(1, min(4, int(raw_total_rounds or 1)))
     raw_rounds_completed = _row_value(row, "rounds_completed", 0)
     rounds_completed = max(0, min(4, int(raw_rounds_completed or 0)))
+    transcript, stage_summaries = _parse_transcript_and_stage_notes(
+        _row_value(row, "transcript_json"),
+        _row_value(row, "stage_summaries_json"),
+    )
     return InterviewRunRecord(
         id=row["id"],
         plan_id=row["plan_id"],
@@ -370,6 +457,8 @@ def _row_to_run_record(row: sqlite3.Row) -> InterviewRunRecord:
         status=row["status"],
         scorecard=scorecard,
         transcript_summary=row["transcript_summary"] or "",
+        transcript=transcript,
+        stage_summaries=stage_summaries,
         started_at=row["started_at"],
         completed_at=row["completed_at"],
         llm_provider=_row_value(row, "llm_provider"),

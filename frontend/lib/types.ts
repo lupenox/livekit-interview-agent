@@ -146,6 +146,26 @@ export type InterviewScorecard = {
   next_steps: string[];
 };
 
+export type TranscriptTurn = {
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+  round_index: number;
+  stage: string;
+  stage_title: string;
+};
+
+export type StageSummaryNote = {
+  round_index: number;
+  round_title: string;
+  round_type: string;
+  stage_index: number;
+  stage: string;
+  stage_title: string;
+  ended_by: string;
+  summary: string;
+};
+
 export type InterviewRunRecord = {
   id: string;
   plan_id: string;
@@ -155,6 +175,8 @@ export type InterviewRunRecord = {
   readiness_score: number | null;
   scorecard: InterviewScorecard | null;
   transcript_summary: string;
+  transcript?: TranscriptTurn[];
+  stage_summaries?: StageSummaryNote[];
   started_at: string;
   completed_at: string | null;
   llm_provider?: string | null;

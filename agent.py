@@ -417,10 +417,13 @@ def _persist_completed_run(
     run_id: str,
     scorecard: InterviewScorecard,
     transcript_summary: str,
-    transcript: list[dict[str, str]],
+    transcript: list[dict[str, Any]],
     assignment: beta_access.Assignment | None = None,
+    *,
+    stage_summaries: list[dict[str, Any]] | None = None,
+    rounds_completed: int | None = None,
 ) -> None:
-    """Save the completed scorecard and transcript to SQLite `interview_runs`."""
+    """Save the completed scorecard, verbatim transcript, and stage summaries to SQLite."""
     conn = None
     try:
         conn = db.connect(assignment.db_path if assignment else None)
@@ -433,6 +436,8 @@ def _persist_completed_run(
             scorecard,
             transcript_summary=transcript_summary,
             transcript=transcript,
+            stage_summaries=stage_summaries,
+            rounds_completed=rounds_completed,
         )
         if updated is None:
             logger.warning("Interview run '%s' was not found in SQLite during completion.", run_id)
@@ -478,7 +483,9 @@ class InterviewContext:
     round_index: int = 0
     stage_index: int = 0
     max_rounds: Optional[int] = None
+    current_stage_title: str = ""
     transcript: list[dict[str, str]] = field(default_factory=list)
+    verbatim_transcript: list[dict[str, Any]] = field(default_factory=list)
     api_keys: dict[str, str] = field(default_factory=dict, repr=False)
 
     def cancel_timeout(self) -> None:
@@ -539,36 +546,127 @@ def _format_transcript_summary(transcript: list[dict[str, str]]) -> str:
     return "\n".join(lines)
 
 
-def _collect_session_dialogue(session: Optional[object]) -> list[dict[str, str]]:
-    """Safely extract recent spoken turns from `session.history.items` when present."""
+def _extract_message_text(item: object) -> str:
+    """Extract clean plain text from a LiveKit `ChatMessage` or history item (never audio)."""
+    text_content = getattr(item, "text_content", None)
+    if callable(text_content):
+        text_content = text_content()
+    if not isinstance(text_content, str):
+        raw_content = getattr(item, "content", None)
+        if isinstance(raw_content, str):
+            text_content = raw_content
+        elif isinstance(raw_content, list):
+            text_content = " ".join(part for part in raw_content if isinstance(part, str))
+    return (text_content or "").strip() if isinstance(text_content, str) else ""
+
+
+def _record_verbatim_turn(
+    interview_ctx: InterviewContext,
+    *,
+    role: str,
+    text: str,
+    timestamp: Optional[str] = None,
+) -> None:
+    """Append a finalized user/assistant spoken text turn to `interview_ctx.verbatim_transcript`."""
+    if role not in ("user", "assistant"):
+        return
+    cleaned = " ".join(text.strip().split())
+    if not cleaned:
+        return
+    if interview_ctx.verbatim_transcript:
+        last = interview_ctx.verbatim_transcript[-1]
+        if last.get("role") == role and last.get("text") == cleaned:
+            return
+    interview_ctx.verbatim_transcript.append(
+        {
+            "role": role,
+            "text": cleaned[:4000],
+            "timestamp": timestamp or db.utc_now_iso(),
+            "round_index": max(1, int(interview_ctx.current_round or 1)),
+            "stage": str(interview_ctx.current_stage or ""),
+            "stage_title": interview_ctx.current_stage_title,
+        }
+    )
+
+
+def _attach_transcript_listeners(session: object, interview_ctx: InterviewContext) -> None:
+    """Subscribe to finalized LiveKit `AgentSession` conversation events to capture verbatim text."""
+    on_fn = getattr(session, "on", None)
+    if not callable(on_fn):
+        return
+
+    def _on_conversation_item_added(event: object) -> None:
+        item = getattr(event, "item", None)
+        if item is None:
+            return
+        role = getattr(item, "role", None)
+        if role not in ("user", "assistant"):
+            return
+        text = _extract_message_text(item)
+        if text:
+            _record_verbatim_turn(interview_ctx, role=role, text=text)
+
+    try:
+        on_fn("conversation_item_added", _on_conversation_item_added)
+    except Exception as exc:
+        logger.debug("Could not attach conversation transcript listener (%s).", type(exc).__name__)
+
+
+def _collect_session_dialogue(session: Optional[object]) -> list[dict[str, Any]]:
+    """Safely extract spoken turns from `session.history.items` when present (fallback/backfill)."""
     history = getattr(session, "history", None)
     items = getattr(history, "items", None)
     if not isinstance(items, (list, tuple)):
         return []
 
-    turns: list[dict[str, str]] = []
-    for item in items[-30:]:
+    turns: list[dict[str, Any]] = []
+    for item in items:
         role = getattr(item, "role", None)
         if role not in ("user", "assistant"):
             continue
-        text_content = getattr(item, "text_content", None)
-        if callable(text_content):
-            text_content = text_content()
-        if not isinstance(text_content, str):
-            raw_content = getattr(item, "content", None)
-            if isinstance(raw_content, str):
-                text_content = raw_content
-            elif isinstance(raw_content, list):
-                text_content = " ".join(part for part in raw_content if isinstance(part, str))
-        cleaned = (text_content or "").strip() if isinstance(text_content, str) else ""
+        cleaned = " ".join(_extract_message_text(item).split())
         if cleaned:
-            turns.append({"role": role, "text": cleaned[:500]})
+            turns.append(
+                {
+                    "role": role,
+                    "text": cleaned[:4000],
+                    "timestamp": "",
+                    "round_index": 1,
+                    "stage": "",
+                    "stage_title": "",
+                }
+            )
     return turns
+
+
+def _format_verbatim_for_grading(
+    turns: list[dict[str, Any]],
+    max_chars: int = 24_000,
+) -> str:
+    """Render turn-by-turn verbatim dialogue for LLM grading within a safe prompt budget."""
+    lines: list[str] = []
+    total_chars = 0
+    for turn in turns:
+        role = turn.get("role")
+        text = (turn.get("text") or "").strip()
+        if role not in ("user", "assistant") or not text:
+            continue
+        speaker = "Candidate" if role == "user" else "Interviewer"
+        stage_title = (turn.get("stage_title") or "").strip()
+        round_idx = turn.get("round_index")
+        prefix = f"[R{round_idx} · {stage_title}] " if stage_title and round_idx else ""
+        line = f"{prefix}{speaker}: {text}"
+        if total_chars + len(line) + 1 > max_chars:
+            lines.append("[... transcript truncated for prompt budget ...]")
+            break
+        lines.append(line)
+        total_chars += len(line) + 1
+    return "\n".join(lines)
 
 
 def _build_grading_messages(
     interview_ctx: InterviewContext,
-    dialogue_turns: Optional[list[dict[str, str]]] = None,
+    dialogue_turns: Optional[list[dict[str, Any]]] = None,
 ) -> list[dict[str, str]]:
     """Build system and user messages requesting a strict JSON `InterviewScorecard`."""
     role = interview_ctx.target_role or (
@@ -581,6 +679,8 @@ def _build_grading_messages(
         "You are an objective, calibrated technical interview evaluator. "
         "Grade the candidate's mock interview performance against the target role, "
         "experience level, difficulty bar, and stage evaluation criteria. "
+        "When a verbatim turn-by-turn transcript is provided, ground your evaluation primarily "
+        "in the candidate's actual spoken answers and cite concrete evidence. "
         "Respond with ONLY a single JSON object containing exactly these keys:\n"
         '{\n'
         '  "overall_score": <integer 0-100>,\n'
@@ -615,14 +715,19 @@ def _build_grading_messages(
         if criteria_lines:
             user_sections.append("Stage Evaluation Criteria:\n- " + "\n- ".join(criteria_lines))
 
-    stage_notes = _format_transcript_summary(interview_ctx.transcript)
-    user_sections.append(f"Stage Notes & Candidate Summaries:\n{stage_notes}")
+    verbatim_turns = (
+        dialogue_turns
+        if dialogue_turns is not None
+        else interview_ctx.verbatim_transcript
+    )
+    if verbatim_turns:
+        formatted_dialogue = _format_verbatim_for_grading(verbatim_turns)
+        if formatted_dialogue:
+            user_sections.append(f"Verbatim Interview Transcript:\n{formatted_dialogue}")
 
-    if dialogue_turns:
-        formatted_dialogue = "\n".join(
-            f"{turn['role']}: {turn['text']}" for turn in dialogue_turns
-        )
-        user_sections.append(f"Recent Spoken Dialogue:\n{formatted_dialogue}")
+    stage_notes = _format_transcript_summary(interview_ctx.transcript)
+    if stage_notes:
+        user_sections.append(f"Stage Notes & Candidate Summaries:\n{stage_notes}")
 
     return [
         {"role": "system", "content": system_prompt},
@@ -670,11 +775,16 @@ async def _grade_interview_transcript(
     interview_ctx: InterviewContext,
     api_keys: Optional[dict[str, str]] = None,
     *,
-    dialogue_turns: Optional[list[dict[str, str]]] = None,
+    dialogue_turns: Optional[list[dict[str, Any]]] = None,
     client: Optional[AsyncOpenAI] = None,
 ) -> InterviewScorecard:
     """Grade the interview transcript via the active LLM provider, with deterministic fallback."""
-    if not interview_ctx.transcript:
+    effective_dialogue = (
+        dialogue_turns
+        if dialogue_turns is not None
+        else interview_ctx.verbatim_transcript
+    )
+    if not interview_ctx.transcript and not effective_dialogue:
         return build_placeholder_scorecard(interview_ctx)
 
     llm_key = _resolve_grading_api_key(interview_ctx, api_keys)
@@ -684,7 +794,7 @@ async def _grade_interview_transcript(
 
     provider_cfg = _get_provider_config(interview_ctx.llm_provider)
     model = _resolve_llm_model(interview_ctx.llm_provider, interview_ctx.llm_model)
-    messages = _build_grading_messages(interview_ctx, dialogue_turns=dialogue_turns)
+    messages = _build_grading_messages(interview_ctx, dialogue_turns=effective_dialogue)
 
     owns_client = client is None
     api_client = client or AsyncOpenAI(api_key=llm_key, base_url=provider_cfg.base_url)
@@ -787,22 +897,37 @@ async def _finalize_and_score_interview(
         stage_title="Scoring & Feedback",
         status="scoring",
     )
-    dialogue_turns = _collect_session_dialogue(session)
+    verbatim_turns = (
+        list(interview_ctx.verbatim_transcript)
+        if interview_ctx.verbatim_transcript
+        else _collect_session_dialogue(session)
+    )
     scorecard = await _grade_interview_transcript(
         interview_ctx,
         interview_ctx.api_keys,
-        dialogue_turns=dialogue_turns,
+        dialogue_turns=verbatim_turns,
     )
     interview_ctx.round_scores.append(scorecard)
 
     transcript_summary = _format_transcript_summary(interview_ctx.transcript)
+    completed_rounds = {
+        entry.get("round_index")
+        for entry in interview_ctx.transcript
+        if entry.get("round_index")
+    }
+    rounds_completed = max(
+        len(completed_rounds),
+        min(interview_ctx.total_rounds, interview_ctx.current_round),
+    )
     if interview_ctx.run_id:
         _persist_completed_run(
             run_id=interview_ctx.run_id,
             scorecard=scorecard,
             transcript_summary=transcript_summary,
-            transcript=interview_ctx.transcript,
+            transcript=verbatim_turns,
             assignment=interview_ctx.assignment,
+            stage_summaries=list(interview_ctx.transcript),
+            rounds_completed=rounds_completed,
         )
 
     interview_ctx.transition_to(InterviewStage.COMPLETED)
@@ -928,6 +1053,7 @@ class DynamicInterviewStageAgent(BaseInterviewStageAgent):
         ctx.stage_index = resolved_stage
         ctx.current_round = resolved_round + 1
         ctx.total_rounds = len(active_rounds)
+        ctx.current_stage_title = self.stage_bp.title
 
         super().__init__(ctx)
 
@@ -1175,6 +1301,7 @@ class SelfIntroductionAgent(BaseInterviewStageAgent):
     )
 
     async def on_enter(self):
+        self.ctx.current_stage_title = "Self Introduction"
         await self._enter_stage("SELF-INTRODUCTION", INTRO_TIMEOUT)
         await _publish_stage_progress(
             self.ctx,
@@ -1237,6 +1364,7 @@ class PastExperienceAgent(BaseInterviewStageAgent):
     )
 
     async def on_enter(self):
+        self.ctx.current_stage_title = "Past Experience"
         await self._enter_stage("PAST EXPERIENCE", PAST_TIMEOUT)
         await _publish_stage_progress(
             self.ctx,
@@ -1347,8 +1475,9 @@ async def _start_interview(ctx: JobContext, *, hosted: bool):
         api_keys=api_keys,
     )
 
-    # Step 3: Build the voice pipeline session.
+    # Step 3: Build the voice pipeline session and attach verbatim transcript capture.
     session = _build_session(interview_ctx, api_keys)
+    _attach_transcript_listeners(session, interview_ctx)
 
     # Step 4: Hand off to the dynamic researched plan runner or classic Stage 1 flow.
     initial_agent = _create_initial_agent(interview_ctx)

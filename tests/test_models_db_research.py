@@ -47,6 +47,8 @@ from models import (
     ResearchedInterviewPlan,
     RoundBlueprint,
     StageBlueprint,
+    StageSummaryNote,
+    TranscriptTurn,
 )
 import research
 from resume_parser import extract_resume_text
@@ -253,6 +255,8 @@ class ModelsTests(unittest.TestCase):
             ResearchedInterviewPlan,
             InterviewPlan,
             InterviewScorecard,
+            TranscriptTurn,
+            StageSummaryNote,
             InterviewRunRecord,
         ):
             schema = to_strict_json_schema(model_cls)
@@ -438,13 +442,38 @@ class DatabaseTests(unittest.TestCase):
             r1.id,
             sc1,
             transcript_summary="Strong round 1 and 2.",
-            transcript=[{"stage": "self_introduction", "summary": "Concise intro"}],
+            transcript=[
+                {
+                    "role": "assistant",
+                    "text": "Tell me about your RAG project.",
+                    "timestamp": "2026-12-11T12:00:00.000Z",
+                    "round_index": 1,
+                    "stage": "self_introduction",
+                    "stage_title": "Self Introduction",
+                },
+                {
+                    "role": "user",
+                    "text": "I built a hybrid retrieval system with BM25 and dense vectors.",
+                    "timestamp": "2026-12-11T12:00:15.000Z",
+                    "round_index": 1,
+                    "stage": "self_introduction",
+                    "stage_title": "Self Introduction",
+                },
+            ],
+            stage_summaries=[{"round_index": 1, "stage": "self_introduction", "summary": "Concise intro"}],
+            rounds_completed=2,
         )
         self.assertIsNotNone(completed1)
         assert completed1 is not None
         self.assertEqual(completed1.status, "completed")
         self.assertEqual(completed1.scorecard, sc1)
         self.assertIsNotNone(completed1.completed_at)
+        self.assertEqual(len(completed1.transcript), 2)
+        self.assertEqual(completed1.transcript[0].role, "assistant")
+        self.assertEqual(completed1.transcript[1].role, "user")
+        self.assertEqual(len(completed1.stage_summaries), 1)
+        self.assertEqual(completed1.stage_summaries[0].summary, "Concise intro")
+        self.assertEqual(completed1.rounds_completed, 2)
 
         r2 = db.create_run(self.conn, newer_plan.id, Difficulty.GRILL_ME, run_id="run-2")
         sc2 = InterviewScorecard(

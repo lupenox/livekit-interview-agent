@@ -27,6 +27,8 @@ import type {
   InterviewRunRecord,
   InterviewScorecard,
   RunStatus,
+  StageSummaryNote,
+  TranscriptTurn,
 } from './types';
 
 // ── Path & Migration Resolution ──────────────────────────────────────────────
@@ -126,6 +128,8 @@ type RunRow = {
   readiness_score: number | null;
   scorecard_json: string | null;
   transcript_summary: string | null;
+  transcript_json?: string | null;
+  stage_summaries_json?: string | null;
   started_at: string;
   completed_at: string | null;
   llm_provider?: string | null;
@@ -151,12 +155,86 @@ function toNumberOrNull(value: number | bigint | null | undefined): number | nul
   return Number.isFinite(num) ? num : null;
 }
 
+function parsePositiveInt(value: unknown, fallback = 1): number {
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 1 ? Math.round(num) : fallback;
+}
+
+function parseTranscriptAndStageNotes(
+  transcriptRaw: string | null | undefined,
+  stageSummariesRaw: string | null | undefined,
+): { transcript: TranscriptTurn[]; stageSummaries: StageSummaryNote[] } {
+  const transcript: TranscriptTurn[] = [];
+  const legacyStageNotes: StageSummaryNote[] = [];
+
+  const rawTurns = parseJsonSafe<unknown[]>(transcriptRaw, []);
+  if (Array.isArray(rawTurns)) {
+    for (const item of rawTurns) {
+      if (!item || typeof item !== 'object') continue;
+      const entry = item as Record<string, unknown>;
+      if (
+        (entry.role === 'user' || entry.role === 'assistant') &&
+        typeof entry.text === 'string' &&
+        entry.text.trim()
+      ) {
+        transcript.push({
+          role: entry.role,
+          text: entry.text.trim(),
+          timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : '',
+          round_index: parsePositiveInt(entry.round_index, 1),
+          stage: typeof entry.stage === 'string' ? entry.stage : '',
+          stage_title: typeof entry.stage_title === 'string' ? entry.stage_title : '',
+        });
+      } else if ('summary' in entry || 'stage' in entry) {
+        legacyStageNotes.push({
+          round_index: parsePositiveInt(entry.round_index, 1),
+          round_title: typeof entry.round_title === 'string' ? entry.round_title : '',
+          round_type: typeof entry.round_type === 'string' ? entry.round_type : '',
+          stage_index: parsePositiveInt(entry.stage_index, 1),
+          stage: typeof entry.stage === 'string' ? entry.stage : '',
+          stage_title: typeof entry.stage_title === 'string' ? entry.stage_title : '',
+          ended_by: typeof entry.ended_by === 'string' ? entry.ended_by : '',
+          summary: typeof entry.summary === 'string' ? entry.summary : '',
+        });
+      }
+    }
+  }
+
+  const stageSummaries: StageSummaryNote[] = [];
+  const rawNotes = parseJsonSafe<unknown[]>(stageSummariesRaw, []);
+  if (Array.isArray(rawNotes)) {
+    for (const item of rawNotes) {
+      if (!item || typeof item !== 'object') continue;
+      const entry = item as Record<string, unknown>;
+      stageSummaries.push({
+        round_index: parsePositiveInt(entry.round_index, 1),
+        round_title: typeof entry.round_title === 'string' ? entry.round_title : '',
+        round_type: typeof entry.round_type === 'string' ? entry.round_type : '',
+        stage_index: parsePositiveInt(entry.stage_index, 1),
+        stage: typeof entry.stage === 'string' ? entry.stage : '',
+        stage_title: typeof entry.stage_title === 'string' ? entry.stage_title : '',
+        ended_by: typeof entry.ended_by === 'string' ? entry.ended_by : '',
+        summary: typeof entry.summary === 'string' ? entry.summary : '',
+      });
+    }
+  }
+
+  return {
+    transcript,
+    stageSummaries: stageSummaries.length > 0 ? stageSummaries : legacyStageNotes,
+  };
+}
+
 function mapRunRow(row: RunRow): InterviewRunRecord {
   const scorecard = parseJsonSafe<InterviewScorecard | null>(row.scorecard_json, null);
   const overallScore = toNumberOrNull(row.overall_score) ?? scorecard?.overall_score ?? null;
   const readinessScore = toNumberOrNull(row.readiness_score) ?? scorecard?.readiness_score ?? null;
   const totalRounds = Math.max(1, Math.min(4, Number(row.total_rounds ?? 1) || 1));
   const roundsCompleted = Math.max(0, Math.min(4, Number(row.rounds_completed ?? 0) || 0));
+  const { transcript, stageSummaries } = parseTranscriptAndStageNotes(
+    row.transcript_json,
+    row.stage_summaries_json,
+  );
 
   return {
     id: String(row.id),
@@ -167,6 +245,8 @@ function mapRunRow(row: RunRow): InterviewRunRecord {
     readiness_score: readinessScore,
     scorecard,
     transcript_summary: String(row.transcript_summary ?? ''),
+    transcript,
+    stage_summaries: stageSummaries,
     started_at: String(row.started_at),
     completed_at: row.completed_at ? String(row.completed_at) : null,
     llm_provider: row.llm_provider ? String(row.llm_provider) : null,

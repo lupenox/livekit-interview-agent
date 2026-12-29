@@ -32,6 +32,7 @@ test('private beta with two isolated accounts', { timeout: 75000 }, async t => {
     MOCKMATE_PRIVATE_DIR: dir, LIVEKIT_API_KEY: 'test-only',
     LIVEKIT_API_SECRET: randomBytes(32).toString('hex'),
     LIVEKIT_URL: 'wss://local-test.invalid', XAI_API_KEY: 'local-test-only',
+    GROQ_API_KEY: 'local-test-only', MOCKMATE_DISABLE_ROOT_DOTENV: '1',
     INTERVIEW_DB_PATH: join(dir, 'legacy.db'),
   };
   const py = (...args) => execFileSync(python, args, { cwd: repo, env, encoding: 'utf8' });
@@ -87,7 +88,7 @@ test('private beta with two isolated accounts', { timeout: 75000 }, async t => {
     const page = await (await call('/', null, 200)).text();
     assert.match(page, /\/auth\/login\?screen_hint=signup/);
     assert.doesNotMatch(page, /Build your interview plan/);
-    for (const path of [plans, runs, '/api/credits']) {
+    for (const path of [plans, runs, '/api/credits', '/api/providers']) {
       await call(path, null, 401);
       await call(path, outsider, 403);
     }
@@ -144,7 +145,11 @@ conn.close()
   await t.test('API issues a short, microphone-only grant for an owned plan', async () => {
     await call(token, bob, 404, { planId: 'alice-plan' });
     await call(token, bob, 413, { targetRole: 'x'.repeat(9000) });
-    first = await (await call(token, alice, 200, { planId: 'alice-plan' })).json();
+    first = await (await call(token, alice, 200, {
+      planId: 'alice-plan',
+      llmProvider: 'grok',
+      llmModel: 'grok-4.6',
+    })).json();
     const claims = JSON.parse(Buffer.from(first.token.split('.')[1], 'base64url').toString());
     assert.equal(claims.video.room, first.roomName);
     assert.equal(claims.video.canPublishData, false);
@@ -153,7 +158,24 @@ conn.close()
     assert.ok(claims.exp <= Math.floor(Date.now() / 1000) + 301);
     assert.ok(Buffer.byteLength(claims.metadata) < 1024);
     assert.equal(JSON.parse(claims.metadata).runId, first.runId);
+    assert.equal(JSON.parse(claims.metadata).llmProvider, 'grok');
+    assert.equal(JSON.parse(claims.metadata).llmModel, 'grok-4.6');
     assert.ok(!JSON.stringify(claims).includes('@example.invalid'));
+
+    // Provider catalog checks auth, reports availability without secrets, and skips deprecated Argon
+    const catalog = await (await call('/api/providers', alice, 200)).json();
+    assert.equal(catalog.defaultProvider, 'groq');
+    assert.ok(!JSON.stringify(catalog).includes('local-test-only'));
+    const gemini = catalog.providers.find(p => p.id === 'gemini');
+    assert.equal(gemini.configured, false);
+    assert.deepEqual(gemini.models.map(m => m.id), ['gemini-4-neon', 'gemini-4-carbon', 'gemini-helium']);
+    // Unconfigured provider & deprecated model rejected cleanly with 400
+    const missingKeyResp = await (await call(token, alice, 400, {
+      planId: 'alice-plan', llmProvider: 'gemini', llmModel: 'gemini-4-neon',
+    })).json();
+    assert.match(missingKeyResp.error, /GEMINI_API_KEY/);
+    await call(token, alice, 400, { planId: 'alice-plan', llmProvider: 'grok', llmModel: 'gemini-4-argon' });
+
     py('-c', `
 import beta_access, sys
 room = beta_access.claim_room(*sys.argv[1:5])
@@ -165,6 +187,8 @@ assert room.directory.name == sys.argv[5] and room.active()
     const detail = runs + '?runId=' + first.runId;
     const result = await (await call(detail, alice, 200)).json();
     assert.equal(result.run.plan_id, 'alice-plan');
+    assert.equal(result.run.llm_provider, 'grok');
+    assert.equal(result.run.llm_model, 'grok-4.6');
     await call(detail, bob, 404);
     await call(runs + '?planId=alice-plan', bob, 404);
     await call(detail + '&planId=bob-plan', alice, 404);
@@ -179,6 +203,7 @@ assert room.directory.name == sys.argv[5] and room.active()
     py('beta_access.py', 'revoke', 'alice@example.invalid');
     await call(plans, alice, 403);
     await call(runs, alice, 403);
+    await call('/api/providers', alice, 403);
     await call(token, alice, 403, {});
     assert.equal(registry.prepare('SELECT 1 FROM rooms WHERE room=?').get(first.roomName), undefined);
     await call(runs, bob, 200);

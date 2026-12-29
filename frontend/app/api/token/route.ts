@@ -21,6 +21,7 @@ import { boundedBody } from '@/lib/bounded-body';
 import { AccessToken, TrackSource, type VideoGrant } from 'livekit-server-sdk';
 
 import { createRun, getPlan } from '@/lib/db';
+import { resolveRequestedModelSelection } from '@/lib/providers';
 import {
   DIFFICULTY_LEVELS,
   EXPERIENCE_LEVELS,
@@ -43,6 +44,8 @@ type TokenRequest = {
   experienceLevel?: string;
   totalRounds?: number;
   company?: string;
+  llmProvider?: string;
+  llmModel?: string;
 };
 
 function resolveDifficulty(raw: string | undefined, fallback: Difficulty): Difficulty {
@@ -91,9 +94,22 @@ export async function POST(request: Request) {
     if (!bounded) return problem(413, 'Payload too large.');
     const body = await bounded.json().catch(() => null) as TokenRequest | null;
     if (!body || typeof body !== 'object' || Array.isArray(body) ||
-        [body.planId, body.targetRole, body.difficulty, body.experienceLevel, body.company, body.participantName]
-          .some(v => v !== undefined && v !== null && typeof v !== 'string')) {
+        [
+          body.planId,
+          body.targetRole,
+          body.difficulty,
+          body.experienceLevel,
+          body.company,
+          body.participantName,
+          body.llmProvider,
+          body.llmModel,
+        ].some(v => v !== undefined && v !== null && typeof v !== 'string')) {
       return problem(400, 'Invalid interview settings.');
+    }
+
+    const modelSelection = resolveRequestedModelSelection(body.llmProvider, body.llmModel);
+    if (!modelSelection.ok) {
+      return problem(400, modelSelection.error);
     }
     const participantName = (body.participantName?.trim() || 'Candidate').slice(0, 80);
     const planId = body.planId?.trim() || undefined;
@@ -135,6 +151,10 @@ export async function POST(request: Request) {
     if (planId) metadataPayload.planId = planId;
     if (runId) metadataPayload.runId = runId;
     if (company) metadataPayload.company = company;
+    if (modelSelection.explicit) {
+      metadataPayload.llmProvider = modelSelection.llmProvider;
+      metadataPayload.llmModel = modelSelection.llmModel;
+    }
 
     const metadata = JSON.stringify(metadataPayload);
     if (Buffer.byteLength(metadata, 'utf-8') >= MAX_METADATA_BYTES) {
@@ -167,7 +187,13 @@ export async function POST(request: Request) {
 
     accessToken.addGrant(grant);
     const jwt = await accessToken.toJwt();
-    if (plan && runId) createRun(member, plan.id, difficulty, runId);
+    if (plan && runId) {
+      createRun(member, plan.id, difficulty, runId, {
+        llmProvider: modelSelection.explicit ? modelSelection.llmProvider : null,
+        llmModel: modelSelection.explicit ? modelSelection.llmModel : null,
+        totalRounds,
+      });
+    }
     assignRoom(member, roomName, identity, planId ?? null, runId);
 
     return NextResponse.json(

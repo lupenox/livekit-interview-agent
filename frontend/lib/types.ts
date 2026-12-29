@@ -66,6 +66,29 @@ export type ExperienceLevel =
 
 export type RunStatus = 'in_progress' | 'completed' | 'abandoned';
 
+export type LLMProviderId = 'groq' | 'grok' | 'gemini';
+
+export type LLMModelOption = {
+  id: string;
+  label: string;
+  note?: string;
+};
+
+export type LLMProviderCatalogItem = {
+  id: LLMProviderId;
+  label: string;
+  configured: boolean;
+  missingEnvHint: string | null;
+  defaultModel: string;
+  models: LLMModelOption[];
+};
+
+export type ProvidersCatalogResponse = {
+  defaultProvider: LLMProviderId;
+  defaultModel: string;
+  providers: LLMProviderCatalogItem[];
+};
+
 // ── Interview Plan & Blueprint Models (Exact Match with `models.py`) ─────────
 
 export type StageBlueprint = {
@@ -121,6 +144,12 @@ export type InterviewRunRecord = {
   transcript_summary: string;
   started_at: string;
   completed_at: string | null;
+  llm_provider?: string | null;
+  llm_model?: string | null;
+  total_rounds?: number;
+  rounds_completed?: number;
+  focus_area?: string | null;
+  rubric_version?: string;
 };
 
 export type InterviewPlanSummary = {

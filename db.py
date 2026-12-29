@@ -345,6 +345,13 @@ def list_plans_with_stats(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 # ── Run CRUD ─────────────────────────────────────────────────────────────────
 
 
+def _row_value(row: sqlite3.Row, key: str, default: Any = None) -> Any:
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return default
+
+
 def _row_to_run_record(row: sqlite3.Row) -> InterviewRunRecord:
     scorecard_raw = row["scorecard_json"]
     scorecard = (
@@ -352,6 +359,10 @@ def _row_to_run_record(row: sqlite3.Row) -> InterviewRunRecord:
         if scorecard_raw
         else None
     )
+    raw_total_rounds = _row_value(row, "total_rounds", 1)
+    total_rounds = max(1, min(4, int(raw_total_rounds or 1)))
+    raw_rounds_completed = _row_value(row, "rounds_completed", 0)
+    rounds_completed = max(0, min(4, int(raw_rounds_completed or 0)))
     return InterviewRunRecord(
         id=row["id"],
         plan_id=row["plan_id"],
@@ -361,6 +372,12 @@ def _row_to_run_record(row: sqlite3.Row) -> InterviewRunRecord:
         transcript_summary=row["transcript_summary"] or "",
         started_at=row["started_at"],
         completed_at=row["completed_at"],
+        llm_provider=_row_value(row, "llm_provider"),
+        llm_model=_row_value(row, "llm_model"),
+        total_rounds=total_rounds,
+        rounds_completed=rounds_completed,
+        focus_area=_row_value(row, "focus_area"),
+        rubric_version=str(_row_value(row, "rubric_version") or "v1"),
     )
 
 
@@ -369,11 +386,22 @@ def create_run(
     plan_id: str,
     difficulty: Difficulty | str,
     run_id: str | None = None,
+    *,
+    llm_provider: str | None = None,
+    llm_model: str | None = None,
+    total_rounds: int = 1,
+    focus_area: str | None = None,
+    rubric_version: str = "v2",
 ) -> InterviewRunRecord:
     """Create a new `in_progress` interview run record linked to `plan_id`."""
     diff_enum = Difficulty(difficulty)
     rid = run_id or str(uuid.uuid4())
     started_at = utc_now_iso()
+    clamped_rounds = max(1, min(4, int(total_rounds or 1)))
+    clean_provider = llm_provider.strip().lower() if isinstance(llm_provider, str) and llm_provider.strip() else None
+    clean_model = llm_model.strip() if isinstance(llm_model, str) and llm_model.strip() else None
+    clean_focus = focus_area.strip()[:200] if isinstance(focus_area, str) and focus_area.strip() else None
+    clean_rubric = rubric_version.strip() if isinstance(rubric_version, str) and rubric_version.strip() else "v2"
 
     conn.execute(
         """
@@ -384,10 +412,27 @@ def create_run(
             status,
             transcript_summary,
             transcript_json,
-            started_at
-        ) VALUES (?, ?, ?, 'in_progress', '', '[]', ?)
+            started_at,
+            llm_provider,
+            llm_model,
+            total_rounds,
+            rounds_completed,
+            focus_area,
+            stage_summaries_json,
+            rubric_version
+        ) VALUES (?, ?, ?, 'in_progress', '', '[]', ?, ?, ?, ?, 0, ?, '[]', ?)
         """,
-        (rid, plan_id, diff_enum.value, started_at),
+        (
+            rid,
+            plan_id,
+            diff_enum.value,
+            started_at,
+            clean_provider,
+            clean_model,
+            clamped_rounds,
+            clean_focus,
+            clean_rubric,
+        ),
     )
     conn.commit()
 
@@ -400,6 +445,12 @@ def create_run(
         transcript_summary="",
         started_at=started_at,
         completed_at=None,
+        llm_provider=clean_provider,
+        llm_model=clean_model,
+        total_rounds=clamped_rounds,
+        rounds_completed=0,
+        focus_area=clean_focus,
+        rubric_version=clean_rubric,
     )
 
 
@@ -409,31 +460,44 @@ def complete_run(
     scorecard: InterviewScorecard,
     transcript_summary: str = "",
     transcript: list[dict[str, Any]] | None = None,
+    *,
+    stage_summaries: list[dict[str, Any]] | None = None,
+    rounds_completed: int | None = None,
+    rubric_version: str | None = None,
 ) -> InterviewRunRecord | None:
     """Mark a run `completed`, storing its scorecard and optional transcript."""
     completed_at = utc_now_iso()
+    sets = [
+        "status = 'completed'",
+        "overall_score = ?",
+        "readiness_score = ?",
+        "scorecard_json = ?",
+        "transcript_summary = ?",
+        "transcript_json = ?",
+        "completed_at = ?",
+    ]
+    params: list[Any] = [
+        scorecard.overall_score,
+        scorecard.readiness_score,
+        scorecard.model_dump_json(),
+        transcript_summary,
+        json.dumps(transcript if transcript is not None else []),
+        completed_at,
+    ]
+    if stage_summaries is not None:
+        sets.append("stage_summaries_json = ?")
+        params.append(json.dumps(stage_summaries))
+    if rounds_completed is not None:
+        sets.append("rounds_completed = ?")
+        params.append(max(0, min(4, int(rounds_completed))))
+    if rubric_version is not None:
+        sets.append("rubric_version = ?")
+        params.append(rubric_version)
+    params.append(run_id)
+
     cursor = conn.execute(
-        """
-        UPDATE interview_runs
-        SET
-            status = 'completed',
-            overall_score = ?,
-            readiness_score = ?,
-            scorecard_json = ?,
-            transcript_summary = ?,
-            transcript_json = ?,
-            completed_at = ?
-        WHERE id = ?
-        """,
-        (
-            scorecard.overall_score,
-            scorecard.readiness_score,
-            scorecard.model_dump_json(),
-            transcript_summary,
-            json.dumps(transcript if transcript is not None else []),
-            completed_at,
-            run_id,
-        ),
+        f"UPDATE interview_runs SET {', '.join(sets)} WHERE id = ?",
+        tuple(params),
     )
     conn.commit()
     if cursor.rowcount == 0:

@@ -37,6 +37,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import time
 import sys
 from contextlib import suppress
@@ -92,6 +93,14 @@ GROK_VOICE_BEHAVIOR_NOTE = (
     "Once a stage goal is met, invoke the stage-transition tool promptly and never mention tool names aloud."
 )
 
+GEMINI_VOICE_BEHAVIOR_NOTE = (
+    "VOICE STYLE FOR GEMINI: "
+    "Speak in plain, natural conversational prose—1 to 3 concise sentences per turn. "
+    "Never use markdown, bullet points, asterisks, emojis, or stage directions. "
+    "Ask one clear question at a time and invoke the stage-transition tool promptly once the stage goal is met; "
+    "never mention tool names aloud."
+)
+
 
 @dataclass(frozen=True)
 class LLMProviderConfig:
@@ -116,7 +125,16 @@ LLM_PROVIDERS: dict[LLMProvider, LLMProviderConfig] = {
         model_envs=("GROK_MODEL", "XAI_MODEL"),
         voice_note=GROK_VOICE_BEHAVIOR_NOTE,
     ),
+    LLMProvider.GEMINI: LLMProviderConfig(
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        default_model="gemini-4-neon",
+        api_key_envs=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        model_envs=("GEMINI_MODEL",),
+        voice_note=GEMINI_VOICE_BEHAVIOR_NOTE,
+    ),
 }
+
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
 
 INTRO_TIMEOUT = 60
 PAST_TIMEOUT = 90
@@ -155,25 +173,59 @@ def _require_any_env(names: tuple[str, ...]) -> str:
     )
 
 
+def _parse_llm_provider(raw: object) -> Optional[LLMProvider]:
+    """Parse a provider name or alias into `LLMProvider`, returning `None` if invalid."""
+    if isinstance(raw, LLMProvider):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    normalized = raw.strip().lower()
+    if not normalized:
+        return None
+    if normalized in LLM_PROVIDER_ALIASES:
+        return LLM_PROVIDER_ALIASES[normalized]
+    try:
+        return LLMProvider(normalized)
+    except ValueError:
+        return None
+
+
+def _clean_model_id(raw: object) -> Optional[str]:
+    """Return a validated model identifier string, or `None` if blank/invalid."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or not _MODEL_ID_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _has_any_llm_api_key() -> bool:
+    """Return True if at least one supported LLM provider has a non-empty key in env."""
+    for cfg in LLM_PROVIDERS.values():
+        if any((os.getenv(name) or "").strip() for name in cfg.api_key_envs):
+            return True
+    return False
+
+
 def _resolve_llm_provider() -> LLMProvider:
-    """Return the active LLM provider (`groq` or `grok`), defaulting to `groq`."""
+    """Return the active LLM provider (`groq`, `grok`, or `gemini`), defaulting to `groq`."""
     raw = (os.getenv("LLM_PROVIDER") or "").strip().lower()
     if not raw:
         return LLMProvider.GROQ
-    if raw in LLM_PROVIDER_ALIASES:
-        return LLM_PROVIDER_ALIASES[raw]
-    try:
-        return LLMProvider(raw)
-    except ValueError:
-        supported = ", ".join(LLMProvider)
-        raise RuntimeError(
-            f"Unsupported LLM_PROVIDER '{raw}'. Supported providers: {supported}."
-        ) from None
+    parsed = _parse_llm_provider(raw)
+    if parsed is not None:
+        return parsed
+    supported = ", ".join(LLMProvider)
+    raise RuntimeError(
+        f"Unsupported LLM_PROVIDER '{raw}'. Supported providers: {supported}."
+    )
 
 
 def _get_provider_config(provider: LLMProvider | str) -> LLMProviderConfig:
     """Return the registry entry for `provider`, failing fast if unknown."""
-    config = LLM_PROVIDERS.get(provider)  # type: ignore[arg-type]
+    parsed = _parse_llm_provider(provider)
+    config = LLM_PROVIDERS.get(parsed) if parsed is not None else None
     if config is None:
         supported = ", ".join(LLMProvider)
         raise RuntimeError(
@@ -182,9 +234,15 @@ def _get_provider_config(provider: LLMProvider | str) -> LLMProviderConfig:
     return config
 
 
-def _resolve_llm_model(provider: LLMProvider | str) -> str:
-    """Resolve the active model name for `provider` from env overrides or registry default."""
+def _resolve_llm_model(
+    provider: LLMProvider | str,
+    model_override: Optional[str] = None,
+) -> str:
+    """Resolve the active model name from an explicit override, env vars, or registry default."""
     config = _get_provider_config(provider)
+    cleaned_override = _clean_model_id(model_override)
+    if cleaned_override:
+        return cleaned_override
     return next(
         (val for env in config.model_envs if (val := (os.getenv(env) or "").strip())),
         config.default_model,
@@ -288,6 +346,20 @@ def _extract_session_config(room: object, participant: object = None) -> dict[st
                     config["totalRounds"] = parsed_rounds
                     break
 
+        if "llmProvider" not in config:
+            for alias in ("llmProvider", "llm_provider"):
+                parsed_provider = _parse_llm_provider(parsed.get(alias))
+                if parsed_provider is not None:
+                    config["llmProvider"] = parsed_provider
+                    break
+
+        if "llmModel" not in config:
+            for alias in ("llmModel", "llm_model"):
+                cleaned_model = _clean_model_id(parsed.get(alias))
+                if cleaned_model is not None:
+                    config["llmModel"] = cleaned_model
+                    break
+
     return config
 
 
@@ -315,6 +387,24 @@ def _load_plan_from_db(plan_id: str, assignment: beta_access.Assignment | None =
         return db.get_plan(conn, plan_id)
     except Exception as exc:
         logger.warning("Could not load assigned plan (%s).", type(exc).__name__)
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _load_run_from_db(
+    run_id: str,
+    assignment: beta_access.Assignment | None = None,
+) -> Optional[Any]:
+    """Hydrate a saved `InterviewRunRecord` from the member's SQLite DB, returning `None` if unavailable."""
+    conn = None
+    try:
+        conn = db.connect(assignment.db_path if assignment else None)
+        db.migrate(conn)
+        return db.get_run(conn, run_id)
+    except Exception as exc:
+        logger.warning("Could not load assigned run (%s).", type(exc).__name__)
         return None
     finally:
         if conn is not None:
@@ -371,6 +461,7 @@ class InterviewContext:
     room: Optional[object] = field(default=None, repr=False)
     timeout_task: Optional[asyncio.Task] = field(default=None, repr=False)
     llm_provider: LLMProvider = LLMProvider.GROQ
+    llm_model: Optional[str] = None
     difficulty: Difficulty = Difficulty.MEDIUM
     experience_level: ExperienceLevel = ExperienceLevel.ENTRY_LEVEL
     total_rounds: int = 1
@@ -590,7 +681,7 @@ async def _grade_interview_transcript(
         return build_placeholder_scorecard(interview_ctx)
 
     provider_cfg = _get_provider_config(interview_ctx.llm_provider)
-    model = _resolve_llm_model(interview_ctx.llm_provider)
+    model = _resolve_llm_model(interview_ctx.llm_provider, interview_ctx.llm_model)
     messages = _build_grading_messages(interview_ctx, dialogue_turns=dialogue_turns)
 
     owns_client = client is None
@@ -1064,19 +1155,40 @@ async def console_entrypoint(ctx: JobContext):
 
 
 async def _start_interview(ctx: JobContext, *, hosted: bool):
-    # Step 1: Resolve LLM provider and validate API keys before network or provider setup.
-    llm_provider = _resolve_llm_provider()
-    api_keys = _load_api_keys(llm_provider)
+    # Step 1: Fail fast on invalid LLM_PROVIDER syntax, missing speech keys, or explicit env provider key.
+    default_provider = _resolve_llm_provider()
+    _require_env("DEEPGRAM_API_KEY")
+    _require_env("ELEVENLABS_API_KEY")
+    explicit_env_provider = bool((os.getenv("LLM_PROVIDER") or "").strip())
+    if explicit_env_provider or not _has_any_llm_api_key():
+        _load_api_keys(default_provider)
 
-    # Step 2: Connect to the room, read compact metadata, and hydrate any saved plan from SQLite.
+    # Step 2: Connect to the room, read compact metadata, and hydrate any saved plan/run from SQLite.
     session_config = await _connect_and_read_config(ctx, hosted=hosted)
     assignment = session_config.get("_assignment")
     if hosted and not assignment:
         raise PermissionError("An assigned room is required.")
+
+    run_id = session_config.get("runId")
+    run_record = _load_run_from_db(run_id, assignment) if run_id else None
+
+    effective_provider = (
+        session_config.get("llmProvider")
+        or _parse_llm_provider(getattr(run_record, "llm_provider", None))
+        or default_provider
+    )
+    effective_model = (
+        session_config.get("llmModel")
+        or _clean_model_id(getattr(run_record, "llm_model", None))
+        or _resolve_llm_model(effective_provider)
+    )
+    api_keys = _load_api_keys(effective_provider)
+
     interview_ctx = _build_interview_context(
         session_config=session_config,
         room=ctx.room,
-        llm_provider=llm_provider,
+        llm_provider=effective_provider,
+        llm_model=effective_model,
         api_keys=api_keys,
     )
 
@@ -1132,6 +1244,7 @@ def _build_interview_context(
     session_config: dict[str, Any],
     room: object,
     llm_provider: LLMProvider,
+    llm_model: Optional[str] = None,
     api_keys: dict[str, str],
 ) -> InterviewContext:
     """Hydrate `InterviewContext` from compact metadata and optional SQLite `InterviewPlan`."""
@@ -1156,6 +1269,7 @@ def _build_interview_context(
                 room=room,
                 assignment=assignment,
                 llm_provider=llm_provider,
+                llm_model=llm_model,
                 difficulty=session_config.get("difficulty") or plan.difficulty,
                 experience_level=session_config.get("experienceLevel") or plan.experience_level,
                 total_rounds=effective_rounds,
@@ -1186,6 +1300,7 @@ def _build_interview_context(
         room=room,
         assignment=assignment,
         llm_provider=llm_provider,
+        llm_model=llm_model,
         difficulty=session_config.get("difficulty") or Difficulty.MEDIUM,
         experience_level=session_config.get("experienceLevel") or ExperienceLevel.ENTRY_LEVEL,
         total_rounds=session_config.get("totalRounds") or 1,
@@ -1204,12 +1319,16 @@ def _create_initial_agent(interview_ctx: InterviewContext) -> BaseInterviewStage
     return SelfIntroductionAgent(interview_ctx)
 
 
-def _build_llm(provider: LLMProvider, api_keys: dict[str, str]) -> openai.LLM:
+def _build_llm(
+    provider: LLMProvider,
+    api_keys: dict[str, str],
+    model: Optional[str] = None,
+) -> openai.LLM:
     """Build the OpenAI-compatible LLM client for the selected provider."""
     config = _get_provider_config(provider)
-    model = _resolve_llm_model(provider)
+    resolved_model = _resolve_llm_model(provider, model)
     return openai.LLM(
-        model=model,
+        model=resolved_model,
         base_url=config.base_url,
         api_key=api_keys["llm"],
     )
@@ -1234,7 +1353,7 @@ def _build_session(interview_ctx: InterviewContext, api_keys: dict[str, str]) ->
             language="en-US",
             api_key=api_keys["deepgram"],
         ),
-        llm=_build_llm(interview_ctx.llm_provider, api_keys),
+        llm=_build_llm(interview_ctx.llm_provider, api_keys, model=interview_ctx.llm_model),
         tts=elevenlabs.TTS(**tts_kwargs),
         turn_handling=TurnHandlingOptions(
             endpointing=EndpointingOptions(

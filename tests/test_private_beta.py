@@ -122,3 +122,20 @@ class HostedAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(session.started_with["agent"], self.worker.SelfIntroductionAgent)
         self.assertTrue(session.userdata.assignment.active())
         self.assertFalse((self.root / "legacy.db").exists())
+
+    async def test_hosted_worker_honors_persisted_run_provider_and_model_from_assigned_db(self):
+        with closing(db.connect(self.private)) as conn:
+            conn.execute(
+                "UPDATE interview_runs SET llm_provider='gemini', llm_model='gemini-4-neon' WHERE id='run'"
+            )
+            conn.commit()
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "gem-secret"}, clear=False):
+            await self.worker.entrypoint(self.ctx)
+        session = self.stubs.session_class.instances[-1]
+        self.assertEqual(session.userdata.llm_provider, models.LLMProvider.GEMINI)
+        self.assertEqual(session.userdata.llm_model, "gemini-4-neon")
+        self.assertEqual(self.stubs.groq_llm.calls[-1]["model"], "gemini-4-neon")
+        self.assertEqual(
+            self.stubs.groq_llm.calls[-1]["base_url"],
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+        )

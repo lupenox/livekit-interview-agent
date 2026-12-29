@@ -14,12 +14,14 @@
 
 import { useMemo } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   BookOpen,
   Building2,
   CheckCircle2,
   Clock,
+  Cpu,
   ExternalLink,
   FileText,
   Flame,
@@ -39,6 +41,8 @@ import {
   ROUND_TYPE_LABELS,
   type Difficulty,
   type InterviewPlan,
+  type LLMProviderCatalogItem,
+  type LLMProviderId,
 } from '@/lib/types';
 
 // ── Formatting Helpers ───────────────────────────────────────────────────────
@@ -81,6 +85,11 @@ type PlanPreviewProps = {
   onDifficultyChange: (difficulty: Difficulty) => void;
   totalRounds: number;
   onTotalRoundsChange: (rounds: number) => void;
+  providers: LLMProviderCatalogItem[];
+  selectedProvider: LLMProviderId;
+  selectedModel: string;
+  onProviderChange: (provider: LLMProviderId) => void;
+  onModelChange: (model: string) => void;
   isRefreshing: boolean;
   isStarting: boolean;
   error: string;
@@ -98,6 +107,11 @@ export function PlanPreview({
   onDifficultyChange,
   totalRounds,
   onTotalRoundsChange,
+  providers,
+  selectedProvider,
+  selectedModel,
+  onProviderChange,
+  onModelChange,
   isRefreshing,
   isStarting,
   error,
@@ -109,6 +123,8 @@ export function PlanPreview({
   const effectiveRounds = Math.max(1, Math.min(maxRounds, totalRounds));
   const difficultyIndex = Math.max(0, DIFFICULTY_LEVELS.indexOf(difficulty));
   const difficultyInfo = DIFFICULTY_META[difficulty];
+  const activeProviderEntry =
+    providers.find((item) => item.id === selectedProvider) ?? providers[0] ?? null;
 
   const { totalDurationSeconds, totalStages } = useMemo(() => {
     const included = plan.rounds.slice(0, effectiveRounds);
@@ -310,6 +326,86 @@ export function PlanPreview({
         </div>
       </div>
 
+      {/* ── Spoken Interview Model & Provider Selector ── */}
+      {providers.length > 0 ? (
+        <div className="glass-card model-selector-card">
+          <div className="card-heading">
+            <div className="card-heading-title">
+              <Cpu size={17} />
+              <span>Spoken Interview Model</span>
+            </div>
+            <span
+              className={`meta-pill ${
+                activeProviderEntry?.configured ? 'meta-pill-emerald' : 'meta-pill-warning'
+              }`}
+            >
+              {activeProviderEntry?.configured ? 'Ready' : 'API key missing'}
+            </span>
+          </div>
+
+          <div className="provider-tabs" role="radiogroup" aria-label="Voice interview LLM provider">
+            {providers.map((provider) => {
+              const isSelected = provider.id === selectedProvider;
+              return (
+                <button
+                  key={provider.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={isSelected}
+                  className={`provider-tab ${isSelected ? 'provider-tab-active' : ''} ${
+                    !provider.configured ? 'provider-tab-unconfigured' : ''
+                  }`}
+                  onClick={() => onProviderChange(provider.id)}
+                >
+                  <span
+                    className={`provider-dot ${
+                      provider.configured ? 'provider-dot-ready' : 'provider-dot-missing'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>{provider.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {activeProviderEntry ? (
+            <div className="model-selector-row">
+              <label className="model-select-label">
+                <span>Model</span>
+                <select
+                  value={selectedModel}
+                  onChange={(event) => onModelChange(event.target.value)}
+                  aria-label="Spoken interview model"
+                >
+                  {activeProviderEntry.models.map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {model.label}
+                      {model.note ? ` — ${model.note}` : ''} ({model.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <p className="control-description model-selector-hint">
+                Controls the live voice interviewer and scorecard grader for this run. Plan
+                research stays on Grok 4.7 web search.
+              </p>
+            </div>
+          ) : null}
+
+          {activeProviderEntry && !activeProviderEntry.configured ? (
+            <div className="provider-missing-banner" role="alert">
+              <AlertTriangle size={16} />
+              <span>
+                <strong>{activeProviderEntry.label}</strong> requires{' '}
+                <code>{activeProviderEntry.missingEnvHint}</code> on the server. Add it to{' '}
+                <code>.env</code> or select a configured provider before starting.
+              </span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* ── Rounds & Stages Breakdown ── */}
       <div className="glass-card section-card">
         <div className="card-heading">
@@ -505,7 +601,12 @@ export function PlanPreview({
           <button
             type="button"
             className="primary-button launch-button"
-            disabled={isStarting || isRefreshing || !participantName.trim()}
+            disabled={
+              isStarting ||
+              isRefreshing ||
+              !participantName.trim() ||
+              Boolean(activeProviderEntry && !activeProviderEntry.configured)
+            }
             onClick={onStartInterview}
           >
             {isStarting ? (

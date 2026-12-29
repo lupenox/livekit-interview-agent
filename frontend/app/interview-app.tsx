@@ -25,7 +25,7 @@
  *      -> displays Scorecard + improvement delta -> "Practice Again" returns to Plan Preview
  */
 
-import { ChangeEvent, FormEvent, useRef, useState } from 'react';
+import { ChangeEvent, FormEvent, useEffect, useRef, useState } from 'react';
 import {
   AudioLines,
   BrainCircuit,
@@ -51,6 +51,9 @@ import {
   type ExperienceLevel,
   type InterviewPlan,
   type InterviewPlanSummary,
+  type LLMProviderCatalogItem,
+  type LLMProviderId,
+  type ProvidersCatalogResponse,
   type ResearchPlanResponse,
 } from '@/lib/types';
 
@@ -88,6 +91,39 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
   const [activePlanBestScore, setActivePlanBestScore] = useState<number | null>(null);
   const [selectedDifficulty, setSelectedDifficulty] = useState<Difficulty>('medium');
   const [selectedRounds, setSelectedRounds] = useState<number>(2);
+  const [providersCatalog, setProvidersCatalog] = useState<LLMProviderCatalogItem[]>([]);
+  const [selectedProvider, setSelectedProvider] = useState<LLMProviderId>('groq');
+  const [selectedModel, setSelectedModel] = useState<string>('llama-3.3-70b-versatile');
+
+  useEffect(() => {
+    let active = true;
+    async function loadProviders() {
+      try {
+        const response = await fetch('/api/providers', { cache: 'no-store' });
+        if (!response.ok) return;
+        const data = (await response.json()) as ProvidersCatalogResponse;
+        if (!active || !Array.isArray(data.providers) || data.providers.length === 0) return;
+        setProvidersCatalog(data.providers);
+        setSelectedProvider(data.defaultProvider);
+        setSelectedModel(data.defaultModel);
+      } catch {
+        // Leave fallback defaults if catalog fetch fails transiently
+      }
+    }
+    void loadProviders();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  function handleProviderChange(providerId: LLMProviderId) {
+    setSelectedProvider(providerId);
+    setLaunchError('');
+    const entry = providersCatalog.find((item) => item.id === providerId);
+    if (entry) {
+      setSelectedModel(entry.defaultModel);
+    }
+  }
 
   // ── Async Status & Session State ──
   const [isResearching, setIsResearching] = useState(false);
@@ -259,6 +295,8 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
           experienceLevel: activePlan.experience_level,
           totalRounds: roundsToRun,
           company: activePlan.company ?? undefined,
+          llmProvider: providersCatalog.length > 0 ? selectedProvider : undefined,
+          llmModel: providersCatalog.length > 0 ? selectedModel : undefined,
         }),
       });
 
@@ -357,6 +395,11 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
           onDifficultyChange={setSelectedDifficulty}
           totalRounds={selectedRounds}
           onTotalRoundsChange={setSelectedRounds}
+          providers={providersCatalog}
+          selectedProvider={selectedProvider}
+          selectedModel={selectedModel}
+          onProviderChange={handleProviderChange}
+          onModelChange={setSelectedModel}
           isRefreshing={isRefreshingPlan}
           isStarting={isStartingRoom}
           error={launchError}

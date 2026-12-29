@@ -76,10 +76,12 @@ class ExperienceLevel(StrEnum):
 class LLMProvider(StrEnum):
     GROQ = "groq"
     GROK = "grok"
+    GEMINI = "gemini"
 
 
 LLM_PROVIDER_ALIASES: dict[str, LLMProvider] = {
     "xai": LLMProvider.GROK,
+    "google": LLMProvider.GEMINI,
 }
 
 
@@ -199,6 +201,12 @@ class InterviewRunRecord(BaseModel):
     transcript_summary: str = ""
     started_at: str
     completed_at: str | None = None
+    llm_provider: str | None = None
+    llm_model: str | None = None
+    total_rounds: int = Field(default=1, ge=1, le=4)
+    rounds_completed: int = Field(default=0, ge=0, le=4)
+    focus_area: str | None = None
+    rubric_version: str = "v1"
 
 
 __all__ = [

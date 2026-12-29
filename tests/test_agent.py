@@ -746,10 +746,13 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
                 "round_4_behavioral",
             ),
         )
-        self.assertEqual(tuple(self.agent.LLMProvider), ("groq", "grok"))
+        self.assertEqual(tuple(self.agent.LLMProvider), ("groq", "grok", "gemini"))
         self.assertEqual(
             self.agent.LLM_PROVIDER_ALIASES,
-            {"xai": self.agent.LLMProvider.GROK},
+            {
+                "xai": self.agent.LLMProvider.GROK,
+                "google": self.agent.LLMProvider.GEMINI,
+            },
         )
 
         # Registry completeness: every LLMProvider has a frozen LLMProviderConfig
@@ -784,10 +787,106 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         )
 
         # Unknown providers fail fast in helper lookups too
-        with self.assertRaisesRegex(RuntimeError, r"groq.*grok"):
+        with self.assertRaisesRegex(RuntimeError, r"groq.*grok.*gemini"):
             self.agent._load_api_keys("unknown-provider")
-        with self.assertRaisesRegex(RuntimeError, r"groq.*grok"):
+        with self.assertRaisesRegex(RuntimeError, r"groq.*grok.*gemini"):
             self.agent._build_llm("unknown-provider", {"llm": "key"})
+
+    async def test_console_entrypoint_supports_gemini_provider_and_per_session_model_override(self):
+        participant = types.SimpleNamespace(
+            metadata=json.dumps(
+                {
+                    "targetRole": "AI Engineer",
+                    "llmProvider": "gemini",
+                    "llmModel": "gemini-4-carbon",
+                }
+            )
+        )
+        room = types.SimpleNamespace(metadata="", remote_participants={})
+        ctx = types.SimpleNamespace(
+            room=room,
+            connect=AsyncMock(),
+            wait_for_participant=AsyncMock(return_value=participant),
+        )
+        env = {
+            "GROQ_API_KEY": "groq-default-key",
+            "GEMINI_API_KEY": "gemini-test-key",
+            "DEEPGRAM_API_KEY": "deepgram-test-key",
+            "ELEVENLABS_API_KEY": "elevenlabs-test-key",
+        }
+
+        with patch.dict(os.environ, env, clear=True):
+            await self.agent.console_entrypoint(ctx)
+
+        self.assertEqual(
+            self.stubs.groq_llm.calls[-1],
+            {
+                "model": "gemini-4-carbon",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "api_key": "gemini-test-key",
+            },
+        )
+        session = self.stubs.session_class.instances[-1]
+        started_agent = session.started_with["agent"]
+        self.assertIs(started_agent.ctx.llm_provider, self.agent.LLMProvider.GEMINI)
+        self.assertEqual(started_agent.ctx.llm_model, "gemini-4-carbon")
+        self.assertIn(self.agent.GEMINI_VOICE_BEHAVIOR_NOTE, started_agent.instructions)
+
+        # Missing GEMINI_API_KEY when session requests Gemini raises clear RuntimeError
+        missing_env = {
+            "GROQ_API_KEY": "groq-default-key",
+            "DEEPGRAM_API_KEY": "deepgram-test-key",
+            "ELEVENLABS_API_KEY": "elevenlabs-test-key",
+        }
+        with patch.dict(os.environ, missing_env, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "Missing GEMINI_API_KEY"):
+                await self.agent.console_entrypoint(ctx)
+
+    async def test_google_alias_and_grok_4_6_session_override(self):
+        participant = types.SimpleNamespace(
+            metadata=json.dumps({"llmProvider": "grok", "llmModel": "grok-4.6"})
+        )
+        ctx = types.SimpleNamespace(
+            room=types.SimpleNamespace(metadata="", remote_participants={}),
+            connect=AsyncMock(),
+            wait_for_participant=AsyncMock(return_value=participant),
+        )
+        env = {
+            "XAI_API_KEY": "xai-key-46",
+            "DEEPGRAM_API_KEY": "deepgram-test-key",
+            "ELEVENLABS_API_KEY": "elevenlabs-test-key",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            await self.agent.console_entrypoint(ctx)
+        self.assertEqual(
+            self.stubs.groq_llm.calls[-1],
+            {
+                "model": "grok-4.6",
+                "base_url": "https://api.x.ai/v1",
+                "api_key": "xai-key-46",
+            },
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_PROVIDER": "google",
+                "GOOGLE_API_KEY": "google-alias-key",
+                "GEMINI_MODEL": "gemini-helium",
+                "DEEPGRAM_API_KEY": "deepgram-test-key",
+                "ELEVENLABS_API_KEY": "elevenlabs-test-key",
+            },
+            clear=True,
+        ):
+            await self.agent.console_entrypoint(types.SimpleNamespace(room=object()))
+        self.assertEqual(
+            self.stubs.groq_llm.calls[-1],
+            {
+                "model": "gemini-helium",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "api_key": "google-alias-key",
+            },
+        )
 
 
 def _make_sample_plan(

@@ -226,8 +226,11 @@ class ModelsTests(unittest.TestCase):
             tuple(ExperienceLevel),
             ("intern", "new_grad", "entry_level", "junior", "mid_level", "senior"),
         )
-        self.assertEqual(tuple(LLMProvider), ("groq", "grok"))
-        self.assertEqual(LLM_PROVIDER_ALIASES, {"xai": LLMProvider.GROK})
+        self.assertEqual(tuple(LLMProvider), ("groq", "grok", "gemini"))
+        self.assertEqual(
+            LLM_PROVIDER_ALIASES,
+            {"xai": LLMProvider.GROK, "google": LLMProvider.GEMINI},
+        )
         self.assertEqual(set(INTERVIEW_ROUNDS), set(InterviewRound))
         self.assertEqual(set(DIFFICULTY_MODIFIERS), set(Difficulty))
         for diff, modifier in DIFFICULTY_MODIFIERS.items():
@@ -294,7 +297,7 @@ class DatabaseTests(unittest.TestCase):
 
     def test_migrations_are_idempotent_and_wal_fk_enabled(self):
         first = db.migrate(self.conn)
-        self.assertEqual(first, ["001_initial_schema.sql"])
+        self.assertEqual(first, ["001_initial_schema.sql", "002_roadmap_features.sql"])
 
         second = db.migrate(self.conn)
         self.assertEqual(second, [])
@@ -408,9 +411,20 @@ class DatabaseTests(unittest.TestCase):
         )
 
         # Create 3 runs on newer_plan: 2 completed (score 88 then 79) + 1 in_progress
-        r1 = db.create_run(self.conn, newer_plan.id, Difficulty.MEDIUM, run_id="run-1")
+        r1 = db.create_run(
+            self.conn,
+            newer_plan.id,
+            Difficulty.MEDIUM,
+            run_id="run-1",
+            llm_provider="gemini",
+            llm_model="gemini-4-neon",
+            total_rounds=2,
+        )
         self.assertEqual(r1.status, "in_progress")
         self.assertIsNone(r1.scorecard)
+        self.assertEqual(r1.llm_provider, "gemini")
+        self.assertEqual(r1.llm_model, "gemini-4-neon")
+        self.assertEqual(r1.total_rounds, 2)
 
         sc1 = InterviewScorecard(
             overall_score=88,

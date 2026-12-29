@@ -128,6 +128,12 @@ type RunRow = {
   transcript_summary: string | null;
   started_at: string;
   completed_at: string | null;
+  llm_provider?: string | null;
+  llm_model?: string | null;
+  total_rounds?: number | null;
+  rounds_completed?: number | null;
+  focus_area?: string | null;
+  rubric_version?: string | null;
 };
 
 function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
@@ -149,6 +155,8 @@ function mapRunRow(row: RunRow): InterviewRunRecord {
   const scorecard = parseJsonSafe<InterviewScorecard | null>(row.scorecard_json, null);
   const overallScore = toNumberOrNull(row.overall_score) ?? scorecard?.overall_score ?? null;
   const readinessScore = toNumberOrNull(row.readiness_score) ?? scorecard?.readiness_score ?? null;
+  const totalRounds = Math.max(1, Math.min(4, Number(row.total_rounds ?? 1) || 1));
+  const roundsCompleted = Math.max(0, Math.min(4, Number(row.rounds_completed ?? 0) || 0));
 
   return {
     id: String(row.id),
@@ -161,6 +169,12 @@ function mapRunRow(row: RunRow): InterviewRunRecord {
     transcript_summary: String(row.transcript_summary ?? ''),
     started_at: String(row.started_at),
     completed_at: row.completed_at ? String(row.completed_at) : null,
+    llm_provider: row.llm_provider ? String(row.llm_provider) : null,
+    llm_model: row.llm_model ? String(row.llm_model) : null,
+    total_rounds: totalRounds,
+    rounds_completed: roundsCompleted,
+    focus_area: row.focus_area ? String(row.focus_area) : null,
+    rubric_version: row.rubric_version ? String(row.rubric_version) : 'v1',
   };
 }
 
@@ -254,14 +268,28 @@ export function listPlansWithStats(member: Member): InterviewPlanSummary[] {
 
 // ── Run Queries & Mutations ──────────────────────────────────────────────────
 
+export type CreateRunOptions = {
+  llmProvider?: string | null;
+  llmModel?: string | null;
+  totalRounds?: number;
+  focusArea?: string | null;
+  rubricVersion?: string;
+};
+
 export function createRun(
   member: Member,
   planId: string,
   difficulty: Difficulty,
   runId?: string,
+  options?: CreateRunOptions,
 ): InterviewRunRecord {
   const id = runId ?? randomUUID();
   const startedAt = new Date().toISOString();
+  const llmProvider = options?.llmProvider?.trim().toLowerCase() || null;
+  const llmModel = options?.llmModel?.trim() || null;
+  const totalRounds = Math.max(1, Math.min(4, Math.round(options?.totalRounds ?? 1)));
+  const focusArea = options?.focusArea?.trim().slice(0, 200) || null;
+  const rubricVersion = options?.rubricVersion?.trim() || 'v2';
 
   return withDatabase(member, (db) => {
     db.prepare(
@@ -273,10 +301,17 @@ export function createRun(
         status,
         transcript_summary,
         transcript_json,
-        started_at
-      ) VALUES (?, ?, ?, 'in_progress', '', '[]', ?)
+        started_at,
+        llm_provider,
+        llm_model,
+        total_rounds,
+        rounds_completed,
+        focus_area,
+        stage_summaries_json,
+        rubric_version
+      ) VALUES (?, ?, ?, 'in_progress', '', '[]', ?, ?, ?, ?, 0, ?, '[]', ?)
       `,
-    ).run(id, planId, difficulty, startedAt);
+    ).run(id, planId, difficulty, startedAt, llmProvider, llmModel, totalRounds, focusArea, rubricVersion);
 
     return {
       id,
@@ -289,6 +324,12 @@ export function createRun(
       transcript_summary: '',
       started_at: startedAt,
       completed_at: null,
+      llm_provider: llmProvider,
+      llm_model: llmModel,
+      total_rounds: totalRounds,
+      rounds_completed: 0,
+      focus_area: focusArea,
+      rubric_version: rubricVersion,
     };
   });
 }

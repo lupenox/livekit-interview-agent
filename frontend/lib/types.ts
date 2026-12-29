@@ -147,7 +147,6 @@ export type InterviewPlanSummary = {
 export type ResearchPlanResponse = {
   plan: InterviewPlan;
   cached: boolean;
-  stageDataPath: string;
 };
 
 // ── UI Display Metadata Helpers ──────────────────────────────────────────────

@@ -287,6 +287,7 @@ async def research_interview_plan(
     force_refresh: bool = False,
     db_path: str | Path | None = None,
     stage_data_path: Path | None = None,
+    export_stage: bool = True,
     cache_ttl_days: int = DEFAULT_CACHE_TTL_DAYS,
     client: AsyncOpenAI | None = None,
 ) -> tuple[InterviewPlan, bool]:
@@ -342,7 +343,8 @@ async def research_interview_plan(
         if not force_refresh:
             cached_plan = db.find_cached_plan(conn, cache_key)
             if cached_plan is not None:
-                db.export_stage_data_json(cached_plan, path=stage_data_path)
+                if export_stage:
+                    db.export_stage_data_json(cached_plan, path=stage_data_path)
                 return cached_plan, True
 
         api_key = _resolve_xai_api_key() if client is None else "injected-client"
@@ -459,7 +461,8 @@ async def research_interview_plan(
             resume_filename=resume_filename if extracted_resume else None,
             resume_summary=resume_summary,
         )
-        db.export_stage_data_json(plan, path=stage_data_path)
+        if export_stage:
+            db.export_stage_data_json(plan, path=stage_data_path)
         return plan, False
     finally:
         conn.close()
@@ -548,12 +551,13 @@ async def _run_cli(args: argparse.Namespace) -> int:
         force_refresh=force_refresh,
         db_path=args.db_path,
         stage_data_path=stage_path,
+        export_stage=not args.no_stage_export,
     )
 
     output = {
         "plan": plan.model_dump(),
         "cached": cached,
-        "stageDataPath": str(stage_path.resolve()),
+        **({} if args.no_stage_export else {"stageDataPath": str(stage_path.resolve())}),
     }
     sys.stdout.write(json.dumps(output) + "\n")
     sys.stdout.flush()
@@ -583,6 +587,8 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional override for exported stage-data.json snapshot path.",
     )
+    parser.add_argument("--no-stage-export", action="store_true",
+                        help="Do not write or return a snapshot for a private web request.")
     args = parser.parse_args(argv)
 
     try:

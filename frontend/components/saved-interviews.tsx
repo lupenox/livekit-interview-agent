@@ -132,7 +132,7 @@ export function SavedInterviews({
     <section className="saved-section" aria-label="Saved interview plans">
       <div className="saved-section-header">
         <div>
-          <div className="eyebrow">Local SQLite Library</div>
+          <div className="eyebrow">Your interview library</div>
           <h2>Saved Interviews</h2>
           <p className="saved-subtitle">
             Re-practice any researched role instantly from cache — zero repeat web search wait or

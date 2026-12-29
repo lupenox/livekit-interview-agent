@@ -38,6 +38,8 @@ import json
 import logging
 import os
 import time
+import sys
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -58,6 +60,7 @@ from livekit.agents import (
 from livekit.plugins import deepgram, elevenlabs, openai, silero
 from openai import AsyncOpenAI
 
+import beta_access
 import db
 from models import (
     DIFFICULTY_MODIFIERS,
@@ -303,15 +306,15 @@ def _active_rounds(interview_ctx: "InterviewContext") -> list[RoundBlueprint]:
     return playable
 
 
-def _load_plan_from_db(plan_id: str) -> Optional[InterviewPlan]:
+def _load_plan_from_db(plan_id: str, assignment: beta_access.Assignment | None = None) -> Optional[InterviewPlan]:
     """Hydrate a saved `InterviewPlan` from SQLite by ID, returning `None` if unavailable."""
     conn = None
     try:
-        conn = db.connect()
+        conn = db.connect(assignment.db_path if assignment else None)
         db.migrate(conn)
         return db.get_plan(conn, plan_id)
     except Exception as exc:
-        logger.warning("Could not load interview plan '%s' from SQLite: %s", plan_id, exc)
+        logger.warning("Could not load assigned plan (%s).", type(exc).__name__)
         return None
     finally:
         if conn is not None:
@@ -323,12 +326,15 @@ def _persist_completed_run(
     scorecard: InterviewScorecard,
     transcript_summary: str,
     transcript: list[dict[str, str]],
+    assignment: beta_access.Assignment | None = None,
 ) -> None:
     """Save the completed scorecard and transcript to SQLite `interview_runs`."""
     conn = None
     try:
-        conn = db.connect()
+        conn = db.connect(assignment.db_path if assignment else None)
         db.migrate(conn)
+        if assignment and (assignment.run_id != run_id or not assignment.active()):
+            raise PermissionError("Interview assignment has ended.")
         updated = db.complete_run(
             conn,
             run_id,
@@ -346,7 +352,7 @@ def _persist_completed_run(
                 scorecard.readiness_score,
             )
     except Exception as exc:
-        logger.warning("Failed to persist completed run '%s' to SQLite: %s", run_id, exc)
+        logger.warning("Could not save assigned scorecard (%s).", type(exc).__name__)
     finally:
         if conn is not None:
             conn.close()
@@ -373,6 +379,7 @@ class InterviewContext:
     # Dynamic multi-round plan & run state
     plan: Optional[InterviewPlan] = None
     plan_id: Optional[str] = None
+    assignment: beta_access.Assignment | None = field(default=None, repr=False)
     run_id: Optional[str] = None
     company: Optional[str] = None
     round_index: int = 0
@@ -599,7 +606,7 @@ async def _grade_interview_transcript(
         raw_content = getattr(getattr(choices[0], "message", None), "content", "") if choices else ""
         return _parse_scorecard_response(raw_content)
     except Exception as exc:
-        logger.warning("Scorecard grading failed; using fallback scorecard: %s", exc)
+        logger.warning("Scorecard grading failed (%s). Using fallback.", type(exc).__name__)
         return build_placeholder_scorecard(interview_ctx)
     finally:
         if owns_client and hasattr(api_client, "close"):
@@ -656,6 +663,7 @@ async def _finalize_and_score_interview(
             scorecard=scorecard,
             transcript_summary=transcript_summary,
             transcript=interview_ctx.transcript,
+            assignment=interview_ctx.assignment,
         )
 
     interview_ctx.transition_to(InterviewStage.COMPLETED)
@@ -1033,13 +1041,38 @@ class PastExperienceAgent(BaseInterviewStageAgent):
 # ── Entrypoint ───────────────────────────────────────────────────────────────
 
 
+async def _monitor_assignment(ctx: JobContext, assignment: beta_access.Assignment):
+    while True:
+        await asyncio.sleep(10)
+        try:
+            if await asyncio.to_thread(assignment.active):
+                continue
+        except Exception:
+            logger.warning("Unable to confirm beta access. Ending the session.")
+        ctx.shutdown(reason="Interview access ended.")
+        return
+
+
 async def entrypoint(ctx: JobContext):
+    """LiveKit always uses registered, single-use assignments for network rooms."""
+    await _start_interview(ctx, hosted=True)
+
+
+async def console_entrypoint(ctx: JobContext):
+    """Only for the SDK's local, offline console mode."""
+    await _start_interview(ctx, hosted=False)
+
+
+async def _start_interview(ctx: JobContext, *, hosted: bool):
     # Step 1: Resolve LLM provider and validate API keys before network or provider setup.
     llm_provider = _resolve_llm_provider()
     api_keys = _load_api_keys(llm_provider)
 
     # Step 2: Connect to the room, read compact metadata, and hydrate any saved plan from SQLite.
-    session_config = await _connect_and_read_config(ctx)
+    session_config = await _connect_and_read_config(ctx, hosted=hosted)
+    assignment = session_config.get("_assignment")
+    if hosted and not assignment:
+        raise PermissionError("An assigned room is required.")
     interview_ctx = _build_interview_context(
         session_config=session_config,
         room=ctx.room,
@@ -1052,7 +1085,16 @@ async def entrypoint(ctx: JobContext):
 
     # Step 4: Hand off to the dynamic researched plan runner or classic Stage 1 flow.
     initial_agent = _create_initial_agent(interview_ctx)
-    await session.start(agent=initial_agent, room=ctx.room)
+    if assignment:
+        monitor = asyncio.create_task(_monitor_assignment(ctx, assignment))
+
+        async def stop_monitor():
+            monitor.cancel()
+            with suppress(asyncio.CancelledError):
+                await monitor
+
+        ctx.add_shutdown_callback(stop_monitor)
+    await session.start(agent=initial_agent, room=ctx.room, record=False)
 
 
 def _load_api_keys(provider: LLMProvider = LLMProvider.GROQ) -> dict[str, str]:
@@ -1065,11 +1107,19 @@ def _load_api_keys(provider: LLMProvider = LLMProvider.GROQ) -> dict[str, str]:
     }
 
 
-async def _connect_and_read_config(ctx: JobContext) -> dict[str, Any]:
+async def _connect_and_read_config(ctx: JobContext, *, hosted: bool = True) -> dict[str, Any]:
     """Step 2: Join the room, wait for the candidate, and parse compact session metadata."""
     await _call_maybe_async(ctx, "connect")
     participant = await _call_maybe_async(ctx, "wait_for_participant")
-    return _extract_session_config(ctx.room, participant=participant)
+    if not hosted:
+        return _extract_session_config(ctx.room, participant=participant)
+    # Never combine fields from other participants or the room in hosted mode.
+    config = _extract_session_config(None, participant=participant)
+    config["_assignment"] = beta_access.claim_room(
+        getattr(ctx.room, "name", ""), getattr(participant, "identity", ""),
+        config.get("planId"), config.get("runId"),
+    )
+    return config
 
 
 async def _connect_and_find_role(ctx: JobContext) -> Optional[str]:
@@ -1087,7 +1137,10 @@ def _build_interview_context(
     """Hydrate `InterviewContext` from compact metadata and optional SQLite `InterviewPlan`."""
     plan_id = session_config.get("planId")
     run_id = session_config.get("runId")
-    plan = _load_plan_from_db(plan_id) if plan_id else None
+    assignment = session_config.get("_assignment")
+    plan = _load_plan_from_db(plan_id, assignment) if plan_id else None
+    if assignment and plan_id and (not plan or plan.id != plan_id or not plan.rounds):
+        raise PermissionError("The assigned interview is unavailable.")
 
     if plan is not None:
         playable_rounds = [round_bp for round_bp in plan.rounds if round_bp.stages]
@@ -1101,6 +1154,7 @@ def _build_interview_context(
             return InterviewContext(
                 target_role=session_config.get("targetRole") or plan.role,
                 room=room,
+                assignment=assignment,
                 llm_provider=llm_provider,
                 difficulty=session_config.get("difficulty") or plan.difficulty,
                 experience_level=session_config.get("experienceLevel") or plan.experience_level,
@@ -1115,6 +1169,8 @@ def _build_interview_context(
                 max_rounds=effective_rounds,
                 api_keys=dict(api_keys),
             )
+        if assignment:
+            raise PermissionError("The assigned interview is unavailable.")
         logger.warning(
             "Loaded plan '%s' has no playable stages; falling back to classic intro flow.",
             plan_id,
@@ -1128,6 +1184,7 @@ def _build_interview_context(
     return InterviewContext(
         target_role=session_config.get("targetRole"),
         room=room,
+        assignment=assignment,
         llm_provider=llm_provider,
         difficulty=session_config.get("difficulty") or Difficulty.MEDIUM,
         experience_level=session_config.get("experienceLevel") or ExperienceLevel.ENTRY_LEVEL,
@@ -1195,4 +1252,5 @@ def _build_session(interview_ctx: InterviewContext, api_keys: dict[str, str]) ->
 
 
 if __name__ == "__main__":
-    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint))
+    run = console_entrypoint if sys.argv[1:2] == ["console"] else entrypoint
+    cli.run_app(WorkerOptions(entrypoint_fnc=run))

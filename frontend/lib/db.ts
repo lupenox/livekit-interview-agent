@@ -3,7 +3,7 @@
  *
  * Control Flow Map
  * ----------------
- * resolveRepoRoot() / getDbPath()
+ * Server-verified private database
  *   -> open DatabaseSync in WAL mode (`busy_timeout=5000`, `foreign_keys=ON`)
  *   -> ensureMigrationsApplied() runs `../migrations/*.sql` idempotently via `schema_migrations`
  *   -> run typed query (`listPlansWithStats`, `getPlan`, `createRun`, `getRun`, `listRuns`)
@@ -12,6 +12,8 @@
  * Shares the exact SQLite schema & UTC ISO-8601 format with Python `db.py`.
  */
 
+import 'server-only';
+import type { Member } from './beta-db';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -39,19 +41,6 @@ export function resolveRepoRoot(): string {
     return parent;
   }
   return parent;
-}
-
-export function getDbPath(): string {
-  const repoRoot = resolveRepoRoot();
-  const configured = (process.env.INTERVIEW_DB_PATH ?? '').trim();
-  const dbPath = configured
-    ? path.isAbsolute(configured)
-      ? configured
-      : path.resolve(repoRoot, configured)
-    : path.join(repoRoot, 'data', 'interviews.db');
-
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  return dbPath;
 }
 
 function ensureMigrationsApplied(db: DatabaseSync): void {
@@ -90,12 +79,9 @@ function ensureMigrationsApplied(db: DatabaseSync): void {
   }
 }
 
-function withDatabase<T>(callback: (db: DatabaseSync) => T, dbPathOverride?: string): T {
-  const targetPath = dbPathOverride ?? getDbPath();
-  if (targetPath !== ':memory:') {
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-  }
-
+function withDatabase<T>(member: Member, callback: (db: DatabaseSync) => T): T {
+  if (!member?.dbPath) throw new Error('Private interview database required.');
+  const targetPath = member.dbPath;
   const db = new DatabaseSync(targetPath, { timeout: 5000 });
   try {
     db.exec('PRAGMA journal_mode=WAL;');
@@ -180,19 +166,19 @@ function mapRunRow(row: RunRow): InterviewRunRecord {
 
 // ── Plan Queries ─────────────────────────────────────────────────────────────
 
-export function getPlan(planId: string, dbPathOverride?: string): InterviewPlan | null {
-  return withDatabase((db) => {
+export function getPlan(member: Member, planId: string): InterviewPlan | null {
+  return withDatabase(member, (db) => {
     const row = db
       .prepare('SELECT plan_json FROM interview_plans WHERE id = ?')
       .get(planId) as { plan_json: string } | undefined;
 
     if (!row?.plan_json) return null;
     return parseJsonSafe<InterviewPlan | null>(row.plan_json, null);
-  }, dbPathOverride);
+  });
 }
 
-export function listPlansWithStats(dbPathOverride?: string): InterviewPlanSummary[] {
-  return withDatabase((db) => {
+export function listPlansWithStats(member: Member): InterviewPlanSummary[] {
+  return withDatabase(member, (db) => {
     const rows = db
       .prepare(
         `
@@ -263,21 +249,21 @@ export function listPlansWithStats(dbPathOverride?: string): InterviewPlanSummar
     }
 
     return summaries;
-  }, dbPathOverride);
+  });
 }
 
 // ── Run Queries & Mutations ──────────────────────────────────────────────────
 
 export function createRun(
+  member: Member,
   planId: string,
   difficulty: Difficulty,
   runId?: string,
-  dbPathOverride?: string,
 ): InterviewRunRecord {
   const id = runId ?? randomUUID();
   const startedAt = new Date().toISOString();
 
-  return withDatabase((db) => {
+  return withDatabase(member, (db) => {
     db.prepare(
       `
       INSERT INTO interview_runs (
@@ -304,21 +290,21 @@ export function createRun(
       started_at: startedAt,
       completed_at: null,
     };
-  }, dbPathOverride);
+  });
 }
 
-export function getRun(runId: string, dbPathOverride?: string): InterviewRunRecord | null {
-  return withDatabase((db) => {
+export function getRun(member: Member, runId: string): InterviewRunRecord | null {
+  return withDatabase(member, (db) => {
     const row = db
       .prepare('SELECT * FROM interview_runs WHERE id = ?')
       .get(runId) as RunRow | undefined;
 
     return row ? mapRunRow(row) : null;
-  }, dbPathOverride);
+  });
 }
 
-export function listRuns(planId?: string, dbPathOverride?: string): InterviewRunRecord[] {
-  return withDatabase((db) => {
+export function listRuns(member: Member, planId?: string): InterviewRunRecord[] {
+  return withDatabase(member, (db) => {
     const rows = planId
       ? (db
           .prepare(
@@ -339,5 +325,5 @@ export function listRuns(planId?: string, dbPathOverride?: string): InterviewRun
           .all() as RunRow[]);
 
     return rows.map(mapRunRow);
-  }, dbPathOverride);
+  });
 }

@@ -1,6 +1,6 @@
 # MockMate: AI Engineering Interview Simulator
 
-MockMate runs real-time voice mock interviews for AI engineering roles. Research a tailored plan, practice out loud through one to four rounds in your browser, then review a saved scorecard. Past scorecards stay in local history so you can compare practice sessions over time.
+MockMate runs real-time voice mock interviews for AI engineering roles. Research a tailored plan, practice out loud through one to four rounds in your browser, then review a saved scorecard. Past scorecards stay in your account history so you can compare practice sessions over time.
 
 ## How it works
 
@@ -9,7 +9,7 @@ MockMate runs real-time voice mock interviews for AI engineering roles. Research
 - **Practice out loud.** A LiveKit voice agent conducts the interview. It advances when a stage is complete, with per-stage timeouts so a stalled round cannot hang the session.
 - **Review your results.** After the last selected round, the app grades a scorecard, speaks a short wrap-up, and saves the result to interview history.
 
-The app uses a Next.js frontend, a Python worker built with LiveKit Agents, and a shared SQLite database for interview plans and results.
+The app uses a Next.js frontend, a Python worker built with LiveKit Agents, and a private SQLite database per beta member. Follow the [private beta setup](PRIVATE_BETA.md) to configure Auth0, invite testers and run the isolation tests.
 
 If a session starts without a saved `planId`, the original two-stage interview (`self_introduction` → `past_experience`) still runs as a fallback. See the [roadmap](ROADMAP.md) for planned work such as a live stage progress bar, verbatim transcripts, category sub-scores, a stats dashboard, and a leaderboard.
 
@@ -48,7 +48,7 @@ Plan research is separate from the spoken interview. `research.py` always calls 
 - **Scorecard and history.** After the last selected round, the worker grades an `InterviewScorecard` (`overall_score`, `readiness_score`, strengths, areas to improve, next steps), persists it with `db.complete_run()`, and the UI polls `GET /api/runs?runId=...` until the scorecard is ready.
 - **Swappable interview LLM.** `LLM_PROVIDER=groq` (default) or `grok` / `xai` selects the spoken-interview model. Optional `GROQ_MODEL` and `GROK_MODEL` overrides work without code edits.
 - **Patient turn handling.** A `2.0s–6.0s` fixed endpointing window, disabled interruptions, and disabled preemptive generation let candidates pause and think without being cut off.
-- **Server-side API budget monitor.** `/api/credits` aggregates live quota health from ElevenLabs, Deepgram, and Groq without exposing provider keys to the browser.
+- **Admin-only API budget monitor.** `/api/credits` aggregates live quota health from ElevenLabs, Deepgram, and Groq without exposing provider keys to the browser.
 - **Classic fallback.** With no `planId`, `SelfIntroductionAgent` (60s) hands off to `PastExperienceAgent` (90s).
 
 ---
@@ -70,7 +70,8 @@ livekit-interview-agent/
 │   └── test_models_db_research.py        # Models, SQLite, résumé parser, and research tests
 ├── frontend/                             # Next.js 16 + React 19 browser application
 │   ├── app/
-│   │   ├── page.tsx                      # Research form, plan preview, live room, scorecard
+│   │   ├── page.tsx                      # Server-rendered Auth0 and invitation gate
+│   │   ├── interview-app.tsx             # Research form, plan preview, live room, scorecard
 │   │   └── api/
 │   │       ├── plans/route.ts            # Research or list cached interview plans
 │   │       ├── token/route.ts            # Mint LiveKit JWT, create interview run, compact metadata
@@ -89,13 +90,13 @@ livekit-interview-agent/
     └── frontend.yml                      # Next.js ESLint and production build CI
 ```
 
-Python and Next.js share one WAL-mode SQLite file at `data/interviews.db` by default (`INTERVIEW_DB_PATH`). The active researched plan is also exported to `data/stage-data.json`.
+Python and Next.js open the same private database for the current member. The standalone CLI can still use `INTERVIEW_DB_PATH` and export a stage snapshot. The web flow keeps those legacy files separate.
 
 ---
 
 ## Quick Start
 
-Use Python 3.11+ and Node.js 22+ (the frontend reads SQLite through Node’s built-in `node:sqlite` module). Create the Python virtualenv at the repository root as `.venv`; `/api/plans` launches `.venv/bin/python`.
+Use Python 3.11+ and Node.js 24 LTS or newer (the frontend reads SQLite through Node’s built-in `node:sqlite` module). Create the Python virtualenv at the repository root as `.venv`; `/api/plans` launches `.venv/bin/python`.
 
 ### 1. Required API Keys
 
@@ -146,16 +147,16 @@ Console mode has no frontend `planId`, so it uses the classic two-stage fallback
 
 ### 3. Run the Next.js Frontend
 
-In a second terminal:
+First configure [Auth0 and your invitation](PRIVATE_BETA.md). In a second terminal, preserve any existing environment file.
 
 ```bash
 cd frontend
-cp .env.example .env.local   # Populate LiveKit keys and credit-monitor provider keys
+test -f .env.local || cp .env.example .env.local   # Set Auth0 and provider credentials
 npm install
 npm run dev
 ```
 
-Keep the Python worker running. Open `http://localhost:3000`, fill in the research form, click **Research & Build Interview Plan**, review the preview, then click **Start Voice Interview**.
+Keep the Python worker running. Open `http://localhost:3000`, sign in, activate your invitation and fill in the research form, click **Research & Build Interview Plan**, review the preview, then click **Start Voice Interview**.
 
 The frontend research route reads `XAI_API_KEY` from the repository-root `.env` through the Python subprocess. `frontend/.env.local` still needs the LiveKit credentials and the ElevenLabs, Deepgram, and Groq keys used by `/api/credits`.
 
@@ -182,6 +183,7 @@ Run the frontend linter and production build:
 cd frontend
 npm run lint
 npm run build
+npm run test:beta
 ```
 
 ---
@@ -215,7 +217,7 @@ npm run build
 
 ### 5. How Does the Frontend Start a Session and Keep Secrets Off the Browser?
 
-- **Compact JWT Metadata**: `POST /api/token` creates an `in_progress` SQLite run when a `planId` is present, then mints a 90-minute LiveKit `AccessToken`. Metadata stays under 1 KiB and includes `targetRole`, `planId`, `runId`, `difficulty`, `experienceLevel`, `totalRounds`, and optional `company`. The Python worker hydrates the full plan from SQLite with `_extract_session_config()` and `_load_plan_from_db()`.
+- **Compact JWT Metadata**: `POST /api/token` creates an `in_progress` SQLite run when a `planId` is present, then mints a five-minute LiveKit `AccessToken`. Metadata stays under 1 KiB and includes `targetRole`, `planId`, `runId`, `difficulty`, `experienceLevel`, `totalRounds`, and optional `company`. The Python worker hydrates the full plan from SQLite with `_extract_session_config()` and `_load_plan_from_db()`.
 - **Research Stays on the Server**: `/api/plans` validates the form, then spawns `.venv/bin/python -m research --stdin-json`. The xAI key stays in the repository-root `.env`.
 - **Fault-Isolated Credit Checks**: `GET /api/credits` queries ElevenLabs, Deepgram, and Groq in parallel on the server (`Promise.all` wrapped in `safeProvider`). Provider API keys never leave the server, and a `403 Forbidden` (for example, a Deepgram key scoped only for transcription) degrades to `"unavailable"` without blocking the interview or the other providers.
 

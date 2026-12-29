@@ -35,3 +35,9 @@ stage-data.json
 .idea/
 .DS_Store
 Thumbs.db
+
+# Ignore local credentials in every deployment environment.
+.env.*
+!.env.example
+**/.env.*
+!**/.env.example

@@ -58,7 +58,8 @@ class _AgentSession:
         self.updated_agent = None
         self.__class__.instances.append(self)
 
-    async def start(self, *, agent, room):
+    async def start(self, *, agent, room, record=True):
+        self.record = record
         self.started_with = {"agent": agent, "room": room}
 
     def update_agent(self, agent):
@@ -291,7 +292,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         spoken = past.session.say.await_args.args[0]
         self.assertIn("wraps up our mock interview", spoken)
 
-    async def test_entrypoint_builds_expected_voice_pipeline(self):
+    async def test_console_entrypoint_builds_expected_voice_pipeline(self):
         room = object()
         ctx = types.SimpleNamespace(room=room)
         env = {
@@ -301,7 +302,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.dict(os.environ, env, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(self.stubs.vad_class.calls, 1)
         self.assertEqual(
@@ -351,7 +352,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
             session.kwargs["turn_handling"]["preemptive_generation"]["enabled"]
         )
 
-    async def test_entrypoint_fails_before_provider_setup_when_key_is_missing(self):
+    async def test_console_entrypoint_fails_before_provider_setup_when_key_is_missing(self):
         ctx = types.SimpleNamespace(room=object())
         env = {
             "GROQ_API_KEY": "groq-test-key",
@@ -360,7 +361,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(os.environ, env, clear=True):
             with self.assertRaisesRegex(RuntimeError, "Missing ELEVENLABS_API_KEY"):
-                await self.agent.entrypoint(ctx)
+                await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(self.stubs.session_class.instances, [])
 
@@ -400,7 +401,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Staff Backend Engineer", intro.instructions)
         self.assertIn("Staff Backend Engineer", past.instructions)
 
-    async def test_entrypoint_connects_and_waits_for_participant_metadata(self):
+    async def test_console_entrypoint_connects_and_waits_for_participant_metadata(self):
         participant = types.SimpleNamespace(metadata='{"targetRole": "ML Systems Engineer"}')
         room = types.SimpleNamespace(metadata="", remote_participants={})
         ctx = types.SimpleNamespace(
@@ -415,7 +416,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.dict(os.environ, env, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         ctx.connect.assert_awaited_once()
         ctx.wait_for_participant.assert_awaited_once()
@@ -478,7 +479,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
             self.agent.InterviewStage.SCORING_FEEDBACK, "scoring_feedback"
         )
 
-    async def test_entrypoint_passes_optional_elevenlabs_voice_and_model_from_env(self):
+    async def test_console_entrypoint_passes_optional_elevenlabs_voice_and_model_from_env(self):
         ctx = types.SimpleNamespace(room=object())
         env = {
             "GROQ_API_KEY": "groq-test-key",
@@ -489,7 +490,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.dict(os.environ, env, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(
             self.stubs.elevenlabs_tts.calls,
@@ -502,7 +503,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_entrypoint_omits_elevenlabs_voice_id_when_unset_or_blank(self):
+    async def test_console_entrypoint_omits_elevenlabs_voice_id_when_unset_or_blank(self):
         ctx = types.SimpleNamespace(room=object())
         env = {
             "GROQ_API_KEY": "groq-test-key",
@@ -513,7 +514,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.dict(os.environ, env, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(
             self.stubs.elevenlabs_tts.calls,
@@ -526,7 +527,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("voice_id", self.stubs.elevenlabs_tts.calls[0])
 
-    async def test_entrypoint_builds_grok_pipeline_with_xai_api_key_without_groq_key(self):
+    async def test_console_entrypoint_builds_grok_pipeline_with_xai_api_key_without_groq_key(self):
         ctx = types.SimpleNamespace(room=object())
         env = {
             "LLM_PROVIDER": "grok",
@@ -536,7 +537,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.dict(os.environ, env, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(
             self.stubs.groq_llm.calls,
@@ -556,7 +557,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(started_agent.ctx.llm_provider, "grok")
         self.assertIn(self.agent.GROK_VOICE_BEHAVIOR_NOTE, started_agent.instructions)
 
-    async def test_entrypoint_supports_xai_alias_grok_key_alias_and_model_overrides(self):
+    async def test_console_entrypoint_supports_xai_alias_grok_key_alias_and_model_overrides(self):
         ctx = types.SimpleNamespace(room=object())
         env = {
             "LLM_PROVIDER": "  XAI  ",
@@ -567,7 +568,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.dict(os.environ, env, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(
             self.stubs.groq_llm.calls[-1],
@@ -593,7 +594,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
             "ELEVENLABS_API_KEY": "elevenlabs-test-key",
         }
         with patch.dict(os.environ, env_xai_model, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(
             self.stubs.groq_llm.calls[-1],
@@ -610,7 +611,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(resolved, self.agent.LLMProvider.GROQ)
         self.assertEqual(resolved, "groq")
 
-    async def test_entrypoint_fails_fast_on_invalid_llm_provider_before_connect_or_setup(self):
+    async def test_console_entrypoint_fails_fast_on_invalid_llm_provider_before_connect_or_setup(self):
         ctx = types.SimpleNamespace(
             room=object(),
             connect=AsyncMock(),
@@ -625,14 +626,14 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(os.environ, env, clear=True):
             with self.assertRaisesRegex(RuntimeError, r"groq.*grok"):
-                await self.agent.entrypoint(ctx)
+                await self.agent.console_entrypoint(ctx)
 
         ctx.connect.assert_not_awaited()
         ctx.wait_for_participant.assert_not_awaited()
         self.assertEqual(self.stubs.vad_class.calls, 0)
         self.assertEqual(self.stubs.session_class.instances, [])
 
-    async def test_entrypoint_grok_fails_fast_when_xai_key_missing_before_connect(self):
+    async def test_console_entrypoint_grok_fails_fast_when_xai_key_missing_before_connect(self):
         ctx = types.SimpleNamespace(
             room=object(),
             connect=AsyncMock(),
@@ -647,7 +648,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(os.environ, env, clear=True):
             with self.assertRaisesRegex(RuntimeError, "Missing XAI_API_KEY"):
-                await self.agent.entrypoint(ctx)
+                await self.agent.console_entrypoint(ctx)
 
         ctx.connect.assert_not_awaited()
         ctx.wait_for_participant.assert_not_awaited()
@@ -979,7 +980,7 @@ class DynamicInterviewRunnerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.agent._extract_session_config(bad_room), {})
 
-    async def test_entrypoint_hydrates_saved_plan_from_sqlite_and_launches_dynamic_agent(self):
+    async def test_console_entrypoint_hydrates_saved_plan_from_sqlite_and_launches_dynamic_agent(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "test.db"
             plan = _make_sample_plan(
@@ -1023,7 +1024,7 @@ class DynamicInterviewRunnerTests(unittest.IsolatedAsyncioTestCase):
             }
 
             with patch.dict(os.environ, env, clear=True):
-                await self.agent.entrypoint(ctx)
+                await self.agent.console_entrypoint(ctx)
 
             session = self.stubs.session_class.instances[-1]
             started_agent = session.started_with["agent"]
@@ -1062,7 +1063,7 @@ class DynamicInterviewRunnerTests(unittest.IsolatedAsyncioTestCase):
                 wait_for_participant=AsyncMock(return_value=missing_participant),
             )
             with patch.dict(os.environ, env, clear=True):
-                await self.agent.entrypoint(missing_ctx)
+                await self.agent.console_entrypoint(missing_ctx)
 
             fallback_agent = self.stubs.session_class.instances[-1].started_with["agent"]
             self.assertIsInstance(fallback_agent, self.agent.SelfIntroductionAgent)

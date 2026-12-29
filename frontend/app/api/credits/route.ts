@@ -14,6 +14,7 @@
  */
 
 import { NextResponse } from 'next/server';
+import { requireMember } from '@/lib/access';
 import type { CreditStatus, ProviderCredit } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
@@ -342,13 +343,14 @@ async function safeProvider(
 ): Promise<ProviderCredit> {
   try {
     return await loader();
-  } catch (error) {
-    console.error(`[credits] ${provider}`, error);
+  } catch {
     return unavailable(provider, label, 'Usage data is temporarily unavailable.');
   }
 }
 
-export async function GET() {
+export async function GET(request: Request) {
+  const member = await requireMember(request, true);
+  if (member instanceof Response) return member;
   const providers = await Promise.all([
     safeProvider('ElevenLabs', 'Voice credits', getElevenLabsCredits),
     safeProvider('Deepgram', 'Speech balance', getDeepgramCredits),

@@ -139,7 +139,7 @@ export function PlanPreview({
         <div className="plan-top-actions">
           <span className={`status-badge ${cached ? 'badge-cached' : 'badge-fresh'}`}>
             <Sparkles size={13} />
-            {cached ? 'Loaded from local cache' : 'Fresh Grok 4.7 research'}
+            {cached ? 'Loaded from your history' : 'Fresh Grok 4.7 research'}
           </span>
 
           <button

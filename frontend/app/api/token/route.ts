@@ -9,13 +9,16 @@
  *           `in_progress` row in `interview_runs` to obtain `runId`
  *   Step 3: Build strictly compact (< 1 KiB) JWT metadata `{ targetRole, planId,
  *           runId, difficulty, experienceLevel, totalRounds, company }`
- *   Step 4: Sign LiveKit AccessToken with `ttl: '90m'` and return `{ token,
+ *   Step 4: Sign LiveKit AccessToken with `ttl: '5m'` and return `{ token,
  *           participantToken, roomName, serverUrl, participantName, runId }`
  */
 
 import { randomUUID } from 'node:crypto';
 import { NextResponse } from 'next/server';
-import { AccessToken, type VideoGrant } from 'livekit-server-sdk';
+import { problem, requireMember } from '@/lib/access';
+import { assignRoom, takeQuota } from '@/lib/beta-db';
+import { boundedBody } from '@/lib/bounded-body';
+import { AccessToken, TrackSource, type VideoGrant } from 'livekit-server-sdk';
 
 import { createRun, getPlan } from '@/lib/db';
 import {
@@ -70,6 +73,8 @@ function clampRounds(raw: number | undefined, maxRounds: number, fallback: numbe
 }
 
 export async function POST(request: Request) {
+  const member = await requireMember(request);
+  if (member instanceof Response) return member;
   try {
     const livekitUrl = process.env.LIVEKIT_URL;
     const apiKey = process.env.LIVEKIT_API_KEY;
@@ -82,13 +87,20 @@ export async function POST(request: Request) {
       );
     }
 
-    const body = (await request.json().catch(() => ({}))) as TokenRequest;
+    const bounded = await boundedBody(request, 8192);
+    if (!bounded) return problem(413, 'Payload too large.');
+    const body = await bounded.json().catch(() => null) as TokenRequest | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        [body.planId, body.targetRole, body.difficulty, body.experienceLevel, body.company, body.participantName]
+          .some(v => v !== undefined && v !== null && typeof v !== 'string')) {
+      return problem(400, 'Invalid interview settings.');
+    }
     const participantName = (body.participantName?.trim() || 'Candidate').slice(0, 80);
     const planId = body.planId?.trim() || undefined;
 
     let plan = null;
     if (planId) {
-      plan = getPlan(planId);
+      plan = getPlan(member, planId);
       if (!plan) {
         return NextResponse.json(
           { error: 'Selected interview plan could not be found.' },
@@ -111,11 +123,7 @@ export async function POST(request: Request) {
     );
     const company = (body.company?.trim() || plan?.company || '').slice(0, 100) || undefined;
 
-    let runId: string | null = null;
-    if (plan) {
-      const run = createRun(plan.id, difficulty);
-      runId = run.id;
-    }
+    const runId = plan ? randomUUID() : null;
 
     // Keep JWT metadata strictly compact (< 1 KiB); agent hydrates full plan from SQLite via planId.
     const metadataPayload: Record<string, string | number> = {
@@ -136,13 +144,14 @@ export async function POST(request: Request) {
       );
     }
 
+    if (!takeQuota(member, 'room')) return problem(429, 'Hourly interview limit reached.');
     const roomName = `interview-${randomUUID()}`;
     const identity = `candidate-${randomUUID()}`;
 
     const accessToken = new AccessToken(apiKey, apiSecret, {
       identity,
-      name: participantName,
-      ttl: '90m',
+      name: 'Candidate',
+      ttl: '5m',
       metadata,
     });
 
@@ -151,11 +160,15 @@ export async function POST(request: Request) {
       roomJoin: true,
       canPublish: true,
       canSubscribe: true,
-      canPublishData: true,
+      canPublishSources: [TrackSource.MICROPHONE],
+      canPublishData: false,
+      canUpdateOwnMetadata: false,
     };
 
     accessToken.addGrant(grant);
     const jwt = await accessToken.toJwt();
+    if (plan && runId) createRun(member, plan.id, difficulty, runId);
+    assignRoom(member, roomName, identity, planId ?? null, runId);
 
     return NextResponse.json(
       {
@@ -168,8 +181,7 @@ export async function POST(request: Request) {
       },
       { headers: { 'Cache-Control': 'no-store' } },
     );
-  } catch (error) {
-    console.error('Failed to create LiveKit token', error);
+  } catch {
     return NextResponse.json({ error: 'Unable to start the interview.' }, { status: 500 });
   }
 }

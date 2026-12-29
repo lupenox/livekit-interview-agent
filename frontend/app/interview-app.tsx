@@ -70,9 +70,9 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export default function HomePage() {
+export default function InterviewApp({ admin }: { admin: boolean }) {
   // ── Research Form State ──
-  const [participantName, setParticipantName] = useState('Logan');
+  const [participantName, setParticipantName] = useState('');
   const [targetRole, setTargetRole] = useState('AI Engineer');
   const [experienceLevel, setExperienceLevel] = useState<ExperienceLevel>('entry_level');
   const [experienceSummary, setExperienceSummary] = useState('');
@@ -312,6 +312,7 @@ export default function HomePage() {
   if (activeSession) {
     return (
       <InterviewRoom
+        admin={admin}
         connection={activeSession.connection}
         targetRole={activeSession.targetRole}
         company={activeSession.company}
@@ -343,7 +344,7 @@ export default function HomePage() {
           <Mic2 size={20} />
           <span>MockMate</span>
         </div>
-        <span className="prototype-pill">Grok 4.7 Web Research · Voice AI</span>
+        <a href="/auth/logout" className="prototype-pill">Sign out</a>
       </nav>
 
       {activePlan ? (
@@ -378,7 +379,7 @@ export default function HomePage() {
             <p className="hero-description">
               Grok 4.7 researches current hiring loops and role requirements live on the web,
               builds a tailored multi-round voice interview blueprint, and tracks your score
-              progression locally across practice runs.
+              progression across practice runs in your account.
             </p>
 
             <div className="feature-row">
@@ -400,7 +401,7 @@ export default function HomePage() {
           <form className="setup-card research-form" onSubmit={handleResearchSubmit}>
             <div className="setup-heading">
               <span>Build your interview plan</span>
-              <small>Cached in SQLite</small>
+              <small>Private history</small>
             </div>
 
             <div className="form-row-two">
@@ -411,7 +412,7 @@ export default function HomePage() {
                   onChange={(event) => setParticipantName(event.target.value)}
                   required
                   maxLength={60}
-                  placeholder="Logan"
+                  placeholder="Your first name"
                 />
               </label>
 
@@ -554,6 +555,11 @@ export default function HomePage() {
               </div>
             ) : null}
 
+            <small style={{ color: 'var(--muted)', lineHeight: 1.5 }}>
+              Your plan and results are saved to your account. Résumé text goes to xAI for
+              research. Voice and AI providers process your interview. Leave out sensitive details.
+            </small>
+
             {researchError ? <p className="error-message">{researchError}</p> : null}
 
             <button className="primary-button" type="submit" disabled={isResearching}>
@@ -584,7 +590,7 @@ export default function HomePage() {
         <span>LiveKit WebRTC</span>
         <span>Deepgram STT</span>
         <span>ElevenLabs TTS</span>
-        <span>Local SQLite History</span>
+        <span>Personal history</span>
       </section>
     </main>
   );

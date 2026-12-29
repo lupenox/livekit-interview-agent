@@ -1,0 +1,186 @@
+// Local integration only. Auth0's official test helper supplies synthetic SDK sessions.
+// Starts its own production build on loopback and creates a new temporary registry.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DatabaseSync } from 'node:sqlite';
+import { generateSessionCookie } from '@auth0/nextjs-auth0/testing';
+
+test('private beta with two isolated accounts', { timeout: 75000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mockmate-test-'));
+  const repo = resolve('..');
+  const python = join(repo, '.venv', 'bin', 'python');
+  const socket = createServer();
+  socket.listen(0, '127.0.0.1');
+  await once(socket, 'listening');
+  const port = socket.address().port;
+  await new Promise(resolve => socket.close(resolve));
+  const origin = 'http://127.0.0.1:' + port;
+  const secret = randomBytes(32).toString('hex');
+  const env = {
+    PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: 'production',
+    NEXT_TELEMETRY_DISABLED: '1', APP_BASE_URL: origin,
+    AUTH0_DOMAIN: 'mockmate-test.invalid', AUTH0_CLIENT_ID: 'test-only',
+    AUTH0_CLIENT_SECRET: 'test-only', AUTH0_SECRET: secret,
+    MOCKMATE_PRIVATE_DIR: dir, LIVEKIT_API_KEY: 'test-only',
+    LIVEKIT_API_SECRET: randomBytes(32).toString('hex'),
+    LIVEKIT_URL: 'wss://local-test.invalid', XAI_API_KEY: 'local-test-only',
+    INTERVIEW_DB_PATH: join(dir, 'legacy.db'),
+  };
+  const py = (...args) => execFileSync(python, args, { cwd: repo, env, encoding: 'utf8' });
+  for (const name of ['alice', 'bob', 'expired']) py('beta_access.py', 'invite', name + '@example.invalid');
+  const registry = new DatabaseSync(join(dir, 'access.sqlite'));
+  const server = spawn(process.execPath,
+    ['node_modules/next/dist/bin/next', 'start', '-H', '127.0.0.1', '-p', String(port)],
+    { env, stdio: ['ignore', 'ignore', 'inherit'] });
+  t.after(async () => {
+    registry.close();
+    if (server.exitCode === null && server.signalCode === null) {
+      const done = once(server, 'exit');
+      server.kill();
+      await done;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  for (let wait = 0; wait < 100; wait++) {
+    if (server.exitCode !== null) throw Error('Beta server did not start.');
+    try { await fetch(origin); break; } catch { await delay(100); }
+  }
+
+  async function user(name, verified = true, subject = name) {
+    const value = await generateSessionCookie({
+      user: { sub: 'auth0|' + subject, email: name + '@example.invalid', email_verified: verified },
+    }, { secret });
+    return 'mockmateLocal=' + value;
+  }
+
+  async function call(path, cookie, expected, data, site = origin) {
+    const headers = { origin: site };
+    if (cookie) headers.cookie = cookie;
+    if (data !== undefined) headers['content-type'] = 'application/json';
+    const result = await fetch(origin + path, {
+      headers, redirect: 'manual', method: data === undefined ? 'GET' : 'POST',
+      body: data === undefined ? undefined : JSON.stringify(data),
+    });
+    assert.equal(result.status, expected, path + ' returned ' + result.status);
+    return result;
+  }
+
+  const alice = await user('alice');
+  const bob = await user('bob');
+  const outsider = await user('other');
+  const activate = '/api/beta/activate';
+  const plans = '/api/plans';
+  const runs = '/api/runs';
+  const token = '/api/token';
+  const key = name => registry.prepare('SELECT id FROM members WHERE email=?')
+    .get(name + '@example.invalid').id;
+
+  await t.test('welcome screen and access checks precede application work', async () => {
+    const page = await (await call('/', null, 200)).text();
+    assert.match(page, /\/auth\/login\?screen_hint=signup/);
+    assert.doesNotMatch(page, /Build your interview plan/);
+    for (const path of [plans, runs, '/api/credits']) {
+      await call(path, null, 401);
+      await call(path, outsider, 403);
+    }
+    for (const path of [plans, token, activate]) await call(path, null, 401, {});
+    for (const path of [plans, token]) await call(path, outsider, 403, {});
+    await call('/auth/access-token', alice, 404);
+    await call(activate, await user('alice', false), 403, {});
+    await call(activate, alice, 403, {}, 'https://other.invalid');
+    assert.match((await call(activate, outsider, 303, {})).headers.get('location'), /invitation=required/);
+  });
+
+  await t.test('invitations expire, bind once and cannot be reclaimed by email', async () => {
+    registry.exec("UPDATE members SET invite_until=0 WHERE email='expired@example.invalid'");
+    const expired = await user('expired');
+    await call(activate, expired, 303, {});
+    await call(plans, expired, 403);
+    for (const u of [alice, bob]) {
+      assert.equal((await call(activate, u, 303, {})).headers.get('location'), origin + '/');
+      await call('/api/credits', u, 403);
+      const result = await call(plans, u, 200);
+      assert.deepEqual(await result.json(), { plans: [] });
+    }
+    const replacement = await user('alice', true, 'different-account');
+    await call(activate, replacement, 303, {});
+    await call(plans, replacement, 403);
+    assert.match(await (await call('/', alice, 200)).text(), /Build your interview plan/);
+    await call(plans, alice, 403, {}, 'https://other.invalid');
+    await call(token, alice, 403, {}, 'https://other.invalid');
+  });
+
+  await t.test('identical research requests stay in different private caches', async () => {
+    for (const [name, cookie] of [['alice', alice], ['bob', bob]]) {
+      py('-c', `
+import db, sys
+from tests.test_models_db_research import _make_sample_plan
+conn = db.connect(sys.argv[1])
+db.migrate(conn)
+plan = _make_sample_plan(plan_id=sys.argv[2], cache_key=db.make_cache_key("AI Engineer", "entry_level"),
+                         experience_level=db.ExperienceLevel.ENTRY_LEVEL, company=None, experience_summary="")
+db.save_plan(conn, plan)
+conn.close()
+`, join(dir, key(name), 'interviews.db'), name + '-plan');
+      const r = await (await call(plans, cookie, 200, { role: 'AI Engineer' })).json();
+      assert.equal(r.cached, true);
+      assert.equal(r.plan.id, name + '-plan');
+      assert.ok(!('stageDataPath' in r));
+    }
+    const result = await (await call(plans, bob, 200)).json();
+    assert.deepEqual(result.plans.map(p => p.id), ['bob-plan']);
+    assert.equal(existsSync(join(dir, 'legacy.db')), false);
+  });
+
+  let first;
+  await t.test('API issues a short, microphone-only grant for an owned plan', async () => {
+    await call(token, bob, 404, { planId: 'alice-plan' });
+    await call(token, bob, 413, { targetRole: 'x'.repeat(9000) });
+    first = await (await call(token, alice, 200, { planId: 'alice-plan' })).json();
+    const claims = JSON.parse(Buffer.from(first.token.split('.')[1], 'base64url').toString());
+    assert.equal(claims.video.room, first.roomName);
+    assert.equal(claims.video.canPublishData, false);
+    assert.deepEqual(claims.video.canPublishSources, ['microphone']);
+    assert.equal(claims.video.canUpdateOwnMetadata, false);
+    assert.ok(claims.exp <= Math.floor(Date.now() / 1000) + 301);
+    assert.ok(Buffer.byteLength(claims.metadata) < 1024);
+    assert.equal(JSON.parse(claims.metadata).runId, first.runId);
+    assert.ok(!JSON.stringify(claims).includes('@example.invalid'));
+    py('-c', `
+import beta_access, sys
+room = beta_access.claim_room(*sys.argv[1:5])
+assert room.directory.name == sys.argv[5] and room.active()
+`, first.roomName, claims.sub, 'alice-plan', first.runId, key('alice'));
+  });
+
+  await t.test('a second user cannot read the run, even with the exact ID', async () => {
+    const detail = runs + '?runId=' + first.runId;
+    const result = await (await call(detail, alice, 200)).json();
+    assert.equal(result.run.plan_id, 'alice-plan');
+    await call(detail, bob, 404);
+    await call(runs + '?planId=alice-plan', bob, 404);
+    await call(detail + '&planId=bob-plan', alice, 404);
+    assert.deepEqual(await (await call(runs, bob, 200)).json(), { runs: [] });
+    assert.deepEqual(await (await call(runs + '?userId=' + key('alice'), bob, 200)).json(), { runs: [] });
+  });
+
+  await t.test('rate limits and revocation apply to existing sessions', async () => {
+    registry.prepare('UPDATE usage SET attempts=12 WHERE member_id=? AND operation=?').run(key('alice'), 'room');
+    await call(token, alice, 429, {});
+    await call(token, bob, 200, {});
+    py('beta_access.py', 'revoke', 'alice@example.invalid');
+    await call(plans, alice, 403);
+    await call(runs, alice, 403);
+    await call(token, alice, 403, {});
+    assert.equal(registry.prepare('SELECT 1 FROM rooms WHERE room=?').get(first.roomName), undefined);
+    await call(runs, bob, 200);
+  });
+});

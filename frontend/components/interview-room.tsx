@@ -89,6 +89,7 @@ function scoreTone(score: number): 'high' | 'mid' | 'low' {
 // ── Props ────────────────────────────────────────────────────────────────────
 
 type InterviewRoomProps = {
+  admin?: boolean;
   connection: ConnectionDetails;
   targetRole: string;
   company?: string | null;
@@ -101,6 +102,7 @@ type InterviewRoomProps = {
 };
 
 type InterviewExperienceProps = {
+  admin: boolean;
   targetRole: string;
   company?: string | null;
   difficulty: Difficulty;
@@ -112,6 +114,7 @@ type InterviewExperienceProps = {
 // ── Main Room Wrapper (Live Call -> Scorecard Handoff) ───────────────────────
 
 export function InterviewRoom({
+  admin = false,
   connection,
   targetRole,
   company = null,
@@ -159,6 +162,7 @@ export function InterviewRoom({
       className="livekit-shell"
     >
       <InterviewExperience
+        admin={admin}
         targetRole={targetRole}
         company={company}
         difficulty={difficulty}
@@ -174,6 +178,7 @@ export function InterviewRoom({
 // ── Active Interview Stage ───────────────────────────────────────────────────
 
 function InterviewExperience({
+  admin,
   targetRole,
   company,
   difficulty,
@@ -223,7 +228,7 @@ function InterviewExperience({
         </div>
 
         <div className="interview-header-actions">
-          <CreditsHealth />
+          {admin ? <CreditsHealth /> : null}
           <div className="timer-pill">
             <TimerReset size={17} />
             {elapsed}
@@ -256,7 +261,7 @@ function InterviewExperience({
           <strong>Private practice room</strong>
           <span>
             When the interview wraps up (or when you end the call), your scorecard is saved
-            automatically to your local SQLite history.
+            automatically to your interview history.
           </span>
         </div>
       </aside>
@@ -517,7 +522,7 @@ function PostInterviewScorecard({
                 <h3>Finalizing your interview scorecard…</h3>
                 <p>
                   Waiting for the interviewer agent to grade your responses and write the scorecard
-                  to SQLite.
+                  to your account.
                 </p>
               </>
             ) : (

@@ -629,6 +629,30 @@ def list_runs(
     return [_row_to_run_record(row) for row in rows]
 
 
+def get_setting(conn: sqlite3.Connection, key: str) -> str | None:
+    """Read a per-member local setting value by key from `local_settings`."""
+    row = conn.execute(
+        "SELECT value FROM local_settings WHERE key = ?",
+        (key,),
+    ).fetchone()
+    return str(row["value"]) if row is not None else None
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    """Persist a per-member local setting value in `local_settings`."""
+    conn.execute(
+        """
+        INSERT INTO local_settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at
+        """,
+        (key, value, utc_now_iso()),
+    )
+    conn.commit()
+
+
 # ── Runtime Snapshot Export ──────────────────────────────────────────────────
 
 

@@ -551,6 +551,14 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(resolved, custom)
         self.assertTrue(custom.parent.is_dir())
 
+    def test_local_settings_roundtrip(self):
+        db.migrate(self.conn)
+        self.assertIsNone(db.get_setting(self.conn, "display_alias"))
+        db.set_setting(self.conn, "display_alias", "NeuralWolf")
+        self.assertEqual(db.get_setting(self.conn, "display_alias"), "NeuralWolf")
+        db.set_setting(self.conn, "display_alias", "MockMaster")
+        self.assertEqual(db.get_setting(self.conn, "display_alias"), "MockMaster")
+
 
 # ── Resume Parser Tests ──────────────────────────────────────────────────────
 

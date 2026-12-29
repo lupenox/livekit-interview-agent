@@ -231,6 +231,73 @@ export type ResearchPlanResponse = {
   cached: boolean;
 };
 
+// ── Phase 4 Stats Dashboard & History Export/Import Types ────────────────────
+
+export type StatsTrendPoint = {
+  runId: string;
+  planId: string;
+  date: string;
+  role: string;
+  company: string | null;
+  difficulty: Difficulty;
+  experienceLevel: ExperienceLevel;
+  overallScore: number;
+  readinessScore: number;
+};
+
+export type CategoryAggregate = {
+  key: CategoryScoreKey;
+  label: string;
+  averageScore: number;
+  sampleCount: number;
+};
+
+export type RecurringAreaItem = {
+  area: string;
+  count: number;
+};
+
+export type ScoreSliceBreakdown<TKey extends string> = {
+  key: TKey;
+  label: string;
+  count: number;
+  avgOverall: number | null;
+  avgReadiness: number | null;
+  bestOverall: number | null;
+};
+
+export type StatsDashboardData = {
+  totalSessions: number;
+  completedSessions: number;
+  sessionsThisWeek: number;
+  roundsCompleted: number;
+  currentStreakDays: number;
+  longestStreakDays: number;
+  averageOverallScore: number | null;
+  averageReadinessScore: number | null;
+  trend: StatsTrendPoint[];
+  categoryAverages: CategoryAggregate[];
+  recurringAreas: RecurringAreaItem[];
+  byDifficulty: ScoreSliceBreakdown<Difficulty>[];
+  byExperienceLevel: ScoreSliceBreakdown<ExperienceLevel>[];
+};
+
+export type HistoryExportBundle = {
+  schemaVersion: 1;
+  exportedAt: string;
+  settings: {
+    displayAlias: string | null;
+  };
+  plans: InterviewPlan[];
+  runs: InterviewRunRecord[];
+};
+
+export type HistoryImportResult = {
+  importedPlans: number;
+  importedRuns: number;
+  updatedSettings: boolean;
+};
+
 // ── UI Display Metadata Helpers ──────────────────────────────────────────────
 
 export const DIFFICULTY_LEVELS: readonly Difficulty[] = [

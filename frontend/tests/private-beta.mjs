@@ -88,12 +88,12 @@ test('private beta with two isolated accounts', { timeout: 75000 }, async t => {
     const page = await (await call('/', null, 200)).text();
     assert.match(page, /\/auth\/login\?screen_hint=signup/);
     assert.doesNotMatch(page, /Build your interview plan/);
-    for (const path of [plans, runs, '/api/credits', '/api/providers']) {
+    for (const path of [plans, runs, '/api/credits', '/api/providers', '/api/stats', '/api/history/export']) {
       await call(path, null, 401);
       await call(path, outsider, 403);
     }
-    for (const path of [plans, token, activate]) await call(path, null, 401, {});
-    for (const path of [plans, token]) await call(path, outsider, 403, {});
+    for (const path of [plans, token, activate, '/api/history/import']) await call(path, null, 401, {});
+    for (const path of [plans, token, '/api/history/import']) await call(path, outsider, 403, {});
     await call('/auth/access-token', alice, 404);
     await call(activate, await user('alice', false), 403, {});
     await call(activate, alice, 403, {}, 'https://other.invalid');
@@ -249,6 +249,50 @@ conn.close()
     await call(runs + '?runId=' + drill.runId, bob, 404);
   });
 
+  await t.test('stats dashboard and history export/import stay strictly isolated per account', async () => {
+    const aliceStats = await (await call('/api/stats', alice, 200)).json();
+    assert.equal(aliceStats.completedSessions, 1);
+    assert.equal(aliceStats.roundsCompleted, 1);
+    assert.equal(aliceStats.averageOverallScore, 88);
+    assert.equal(aliceStats.categoryAverages[0].key, 'ai_system_design');
+    assert.equal(aliceStats.categoryAverages[0].averageScore, 72);
+
+    const bobStats = await (await call('/api/stats', bob, 200)).json();
+    assert.equal(bobStats.completedSessions, 0);
+    assert.equal(bobStats.trend.length, 0);
+
+    // Export contains only the owner's records and zero secrets/paths/emails
+    const aliceExport = await (await call('/api/history/export', alice, 200)).json();
+    assert.equal(aliceExport.schemaVersion, 1);
+    assert.equal(aliceExport.plans.length, 1);
+    assert.ok(aliceExport.runs.length >= 1);
+    const serializedExport = JSON.stringify(aliceExport);
+    assert.ok(!serializedExport.includes('local-test-only'));
+    assert.ok(!serializedExport.includes(dir));
+    assert.ok(!serializedExport.includes('@example.invalid'));
+
+    // Cross-origin and malformed imports rejected
+    await call('/api/history/import', bob, 403, aliceExport, 'https://other.invalid');
+    await call('/api/history/import', bob, 400, { schemaVersion: 99, plans: [], runs: [] });
+
+    // Importing a bundle into Bob allocates brand-new UUIDs and never exposes or mutates Alice's records
+    const imported = await (await call('/api/history/import', bob, 200, {
+      ...aliceExport,
+      memberId: key('alice'),
+      dbPath: join(dir, key('alice'), 'interviews.db'),
+    })).json();
+    assert.equal(imported.importedPlans, 1);
+    assert.ok(imported.importedRuns >= 1);
+
+    // Bob's imported plan/run got fresh IDs; Bob still cannot fetch Alice's original IDs
+    await call(runs + '?runId=' + first.runId, bob, 404);
+    const bobPlans = await (await call(plans, bob, 200)).json();
+    assert.equal(bobPlans.plans.length, 2);
+    assert.ok(!bobPlans.plans.some(p => p.id === 'alice-plan'));
+    const bobStatsAfter = await (await call('/api/stats', bob, 200)).json();
+    assert.equal(bobStatsAfter.completedSessions, 1);
+  });
+
   await t.test('rate limits and revocation apply to existing sessions', async () => {
     registry.prepare('UPDATE usage SET attempts=12 WHERE member_id=? AND operation=?').run(key('alice'), 'room');
     await call(token, alice, 429, {});
@@ -257,6 +301,9 @@ conn.close()
     await call(plans, alice, 403);
     await call(runs, alice, 403);
     await call('/api/providers', alice, 403);
+    await call('/api/stats', alice, 403);
+    await call('/api/history/export', alice, 403);
+    await call('/api/history/import', alice, 403, { schemaVersion: 1, plans: [], runs: [] });
     await call(token, alice, 403, {});
     assert.equal(registry.prepare('SELECT 1 FROM rooms WHERE room=?').get(first.roomName), undefined);
     await call(runs, bob, 200);

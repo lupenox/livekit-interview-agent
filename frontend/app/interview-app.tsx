@@ -28,6 +28,7 @@
 import { ChangeEvent, FormEvent, useEffect, useRef, useState } from 'react';
 import {
   AudioLines,
+  BarChart3,
   BrainCircuit,
   ChevronDown,
   ChevronUp,
@@ -44,6 +45,7 @@ import {
 import { InterviewRoom } from '@/components/interview-room';
 import { PlanPreview } from '@/components/plan-preview';
 import { SavedInterviews } from '@/components/saved-interviews';
+import { StatsDashboard } from '@/components/stats-dashboard';
 import {
   EXPERIENCE_LEVELS,
   type ConnectionDetails,
@@ -137,6 +139,7 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
   const [researchError, setResearchError] = useState('');
   const [launchError, setLaunchError] = useState('');
   const [savedRefreshKey, setSavedRefreshKey] = useState(0);
+  const [activeTab, setActiveTab] = useState<'planner' | 'stats'>('planner');
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
 
   // ── Research API Call (Fresh or Force-Refreshed) ──
@@ -303,6 +306,7 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
     setSelectedRounds(1);
     setStartRoundIndex(matchedRoundIndex >= 0 ? matchedRoundIndex : 0);
     setFocusArea(target.focusArea);
+    setActiveTab('planner');
     setSavedRefreshKey((prev) => prev + 1);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -428,10 +432,39 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
           <Mic2 size={20} />
           <span>MockMate</span>
         </div>
+
+        <div className="nav-view-tabs" role="tablist" aria-label="MockMate sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'planner'}
+            className={`nav-tab-button ${activeTab === 'planner' ? 'nav-tab-active' : ''}`}
+            onClick={() => setActiveTab('planner')}
+          >
+            <Mic2 size={15} />
+            <span>Planner</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'stats'}
+            className={`nav-tab-button ${activeTab === 'stats' ? 'nav-tab-active' : ''}`}
+            onClick={() => setActiveTab('stats')}
+          >
+            <BarChart3 size={15} />
+            <span>Stats</span>
+          </button>
+        </div>
+
         <a href="/auth/logout" className="prototype-pill">Sign out</a>
       </nav>
 
-      {activePlan ? (
+      {activeTab === 'stats' ? (
+        <StatsDashboard
+          refreshKey={savedRefreshKey}
+          onHistoryImported={() => setSavedRefreshKey((prev) => prev + 1)}
+        />
+      ) : activePlan ? (
         <PlanPreview
           plan={activePlan}
           cached={activePlanCached}
@@ -676,14 +709,16 @@ export default function InterviewApp({ admin }: { admin: boolean }) {
         </section>
       )}
 
-      <SavedInterviews
-        refreshKey={savedRefreshKey}
-        activePlanId={activePlan?.id ?? null}
-        onSelectPlan={handleSelectSavedPlan}
-        onDrillWeakestArea={(summary, target) =>
-          openPrefilledDrillPreview(summary.plan, target, summary.bestOverallScore)
-        }
-      />
+      {activeTab === 'planner' ? (
+        <SavedInterviews
+          refreshKey={savedRefreshKey}
+          activePlanId={activePlan?.id ?? null}
+          onSelectPlan={handleSelectSavedPlan}
+          onDrillWeakestArea={(summary, target) =>
+            openPrefilledDrillPreview(summary.plan, target, summary.bestOverallScore)
+          }
+        />
+      ) : null}
 
       <section className="proof-strip">
         <span>Grok 4.7 Web Search</span>

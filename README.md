@@ -184,6 +184,8 @@ npm run dev
 
 Keep the Python worker running. Open `http://localhost:3000`, sign in, activate your invitation and fill in the research form, click **Research & Build Interview Plan**, review the preview, then click **Start Voice Interview**.
 
+For an on-demand production session on this Linux PC, use `./host_mockmate.sh start` and `./host_mockmate.sh stop`. That launcher builds the frontend, starts the worker, and binds Next.js to localhost. `start_interview.sh` remains the development script.
+
 The frontend research route reads `XAI_API_KEY` from the repository-root `.env` through the Python subprocess. `frontend/.env.local` still needs the LiveKit credentials and the ElevenLabs, Deepgram, and Groq keys used by `/api/credits`.
 
 ---

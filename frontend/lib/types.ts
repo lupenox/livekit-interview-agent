@@ -66,6 +66,42 @@ export type ExperienceLevel =
 
 export type RunStatus = 'in_progress' | 'completed' | 'abandoned';
 
+export type LLMProviderId = 'groq' | 'grok' | 'gemini';
+
+export type LLMModelOption = {
+  id: string;
+  label: string;
+  note?: string;
+};
+
+export type LLMProviderCatalogItem = {
+  id: LLMProviderId;
+  label: string;
+  configured: boolean;
+  missingEnvHint: string | null;
+  defaultModel: string;
+  models: LLMModelOption[];
+};
+
+export type ProvidersCatalogResponse = {
+  defaultProvider: LLMProviderId;
+  defaultModel: string;
+  providers: LLMProviderCatalogItem[];
+};
+
+export type StageProgressEvent = {
+  type: 'stage_update';
+  event: 'enter' | 'advance' | 'timeout' | 'scoring' | 'complete';
+  current_round: number;
+  total_rounds: number;
+  round_title?: string;
+  current_stage: InterviewStage | string;
+  stage_title: string;
+  stage_index?: number;
+  total_stages_in_round?: number;
+  status?: 'active' | 'scoring' | 'completed';
+};
+
 // ── Interview Plan & Blueprint Models (Exact Match with `models.py`) ─────────
 
 export type StageBlueprint = {
@@ -102,12 +138,50 @@ export type InterviewPlan = {
   expires_at: string;
 };
 
+export type CategoryScoreKey =
+  | 'technical_depth'
+  | 'ai_system_design'
+  | 'communication_structure'
+  | 'debugging_problem_solving'
+  | 'ownership_impact';
+
+export type CategoryScores = Record<CategoryScoreKey, number>;
+
 export type InterviewScorecard = {
   overall_score: number;
   readiness_score: number;
+  category_scores?: CategoryScores | null;
   strengths: string[];
   areas_to_improve: string[];
   next_steps: string[];
+};
+
+export type WeakestDrillTarget = {
+  label: string;
+  focusArea: string;
+  categoryKey: CategoryScoreKey | null;
+  score: number | null;
+  preferredRoundType: InterviewRound | null;
+};
+
+export type TranscriptTurn = {
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+  round_index: number;
+  stage: string;
+  stage_title: string;
+};
+
+export type StageSummaryNote = {
+  round_index: number;
+  round_title: string;
+  round_type: string;
+  stage_index: number;
+  stage: string;
+  stage_title: string;
+  ended_by: string;
+  summary: string;
 };
 
 export type InterviewRunRecord = {
@@ -119,8 +193,16 @@ export type InterviewRunRecord = {
   readiness_score: number | null;
   scorecard: InterviewScorecard | null;
   transcript_summary: string;
+  transcript?: TranscriptTurn[];
+  stage_summaries?: StageSummaryNote[];
   started_at: string;
   completed_at: string | null;
+  llm_provider?: string | null;
+  llm_model?: string | null;
+  total_rounds?: number;
+  rounds_completed?: number;
+  focus_area?: string | null;
+  rubric_version?: string;
 };
 
 export type InterviewPlanSummary = {
@@ -147,7 +229,126 @@ export type InterviewPlanSummary = {
 export type ResearchPlanResponse = {
   plan: InterviewPlan;
   cached: boolean;
-  stageDataPath: string;
+};
+
+// ── Phase 4 Stats Dashboard & History Export/Import Types ────────────────────
+
+export type StatsTrendPoint = {
+  runId: string;
+  planId: string;
+  date: string;
+  role: string;
+  company: string | null;
+  difficulty: Difficulty;
+  experienceLevel: ExperienceLevel;
+  overallScore: number;
+  readinessScore: number;
+};
+
+export type CategoryAggregate = {
+  key: CategoryScoreKey;
+  label: string;
+  averageScore: number;
+  sampleCount: number;
+};
+
+export type RecurringAreaItem = {
+  area: string;
+  count: number;
+};
+
+export type ScoreSliceBreakdown<TKey extends string> = {
+  key: TKey;
+  label: string;
+  count: number;
+  avgOverall: number | null;
+  avgReadiness: number | null;
+  bestOverall: number | null;
+};
+
+export type StatsDashboardData = {
+  totalSessions: number;
+  completedSessions: number;
+  sessionsThisWeek: number;
+  roundsCompleted: number;
+  currentStreakDays: number;
+  longestStreakDays: number;
+  averageOverallScore: number | null;
+  averageReadinessScore: number | null;
+  trend: StatsTrendPoint[];
+  categoryAverages: CategoryAggregate[];
+  recurringAreas: RecurringAreaItem[];
+  byDifficulty: ScoreSliceBreakdown<Difficulty>[];
+  byExperienceLevel: ScoreSliceBreakdown<ExperienceLevel>[];
+};
+
+export type HistoryExportBundle = {
+  schemaVersion: 1;
+  exportedAt: string;
+  settings: {
+    displayAlias: string | null;
+  };
+  plans: InterviewPlan[];
+  runs: InterviewRunRecord[];
+};
+
+export type HistoryImportResult = {
+  importedPlans: number;
+  importedRuns: number;
+  updatedSettings: boolean;
+};
+
+// ── Phase 5 Personal Bests & Private Leaderboard Types ───────────────────────
+
+export type LeaderboardPeriod = 'weekly' | 'all_time';
+
+export type RoundBucket = 'all' | 'sprint_1' | 'loop_2_3' | 'gauntlet_4';
+
+export type ConcreteRoundBucket = Exclude<RoundBucket, 'all'>;
+
+export type LeaderboardEntry = {
+  rank: number;
+  runId: string;
+  alias: string;
+  role: string;
+  company: string | null;
+  difficulty: Difficulty;
+  experienceLevel: ExperienceLevel;
+  roundCount: number;
+  roundBucket: ConcreteRoundBucket;
+  overallScore: number;
+  readinessScore: number;
+  rubricVersion: string;
+  completedAt: string;
+  badges: string[];
+};
+
+export type PersonalBestBucketRecord = {
+  difficulty: Difficulty;
+  experienceLevel: ExperienceLevel;
+  roundBucket: ConcreteRoundBucket;
+  bestOverall: number;
+  bestReadiness: number;
+  attempts: number;
+};
+
+export type PersonalBestsSummary = {
+  highestOverall: LeaderboardEntry | null;
+  bestGrillMe: LeaderboardEntry | null;
+  bestFourRoundGauntlet: LeaderboardEntry | null;
+  bestOneRoundSprint: LeaderboardEntry | null;
+  longestStreakDays: number;
+  byBucket: PersonalBestBucketRecord[];
+};
+
+export type LeaderboardResponse = {
+  scope: 'private_local';
+  period: LeaderboardPeriod;
+  roundBucket: RoundBucket;
+  displayAlias: string;
+  personalBests: PersonalBestsSummary;
+  entries: LeaderboardEntry[];
+  communitySyncAvailable: false;
 };
 
 // ── UI Display Metadata Helpers ──────────────────────────────────────────────
@@ -221,3 +422,86 @@ export const ROUND_TYPE_LABELS: Record<InterviewRound, string> = {
   round_3_system_design: 'System Design',
   round_4_behavioral: 'Behavioral',
 };
+
+export const CATEGORY_SCORE_META: ReadonlyArray<{
+  key: CategoryScoreKey;
+  label: string;
+  shortLabel: string;
+  preferredRoundType: InterviewRound;
+}> = [
+  {
+    key: 'technical_depth',
+    label: 'Technical Depth',
+    shortLabel: 'Technical',
+    preferredRoundType: 'round_2_technical',
+  },
+  {
+    key: 'ai_system_design',
+    label: 'AI System Design & Trade-offs',
+    shortLabel: 'System Design',
+    preferredRoundType: 'round_3_system_design',
+  },
+  {
+    key: 'communication_structure',
+    label: 'Communication & Structure',
+    shortLabel: 'Communication',
+    preferredRoundType: 'round_1_intro',
+  },
+  {
+    key: 'debugging_problem_solving',
+    label: 'Debugging & Problem Solving',
+    shortLabel: 'Debugging',
+    preferredRoundType: 'round_2_technical',
+  },
+  {
+    key: 'ownership_impact',
+    label: 'Ownership & Impact',
+    shortLabel: 'Ownership',
+    preferredRoundType: 'round_4_behavioral',
+  },
+];
+
+export function getWeakestDrillTarget(
+  scorecard: InterviewScorecard | null | undefined,
+): WeakestDrillTarget | null {
+  if (!scorecard) return null;
+
+  const topArea = scorecard.areas_to_improve.find((item) => item.trim().length > 0)?.trim() ?? null;
+  const categories = scorecard.category_scores;
+
+  if (categories) {
+    let lowestMeta = CATEGORY_SCORE_META[0];
+    let lowestScore = Number.POSITIVE_INFINITY;
+    for (const meta of CATEGORY_SCORE_META) {
+      const value = categories[meta.key];
+      if (typeof value === 'number' && Number.isFinite(value) && value < lowestScore) {
+        lowestScore = value;
+        lowestMeta = meta;
+      }
+    }
+    if (Number.isFinite(lowestScore)) {
+      const focusArea = topArea
+        ? `${lowestMeta.label} — ${topArea}`.slice(0, 180)
+        : lowestMeta.label;
+      return {
+        label: lowestMeta.label,
+        focusArea,
+        categoryKey: lowestMeta.key,
+        score: Math.round(lowestScore),
+        preferredRoundType: lowestMeta.preferredRoundType,
+      };
+    }
+  }
+
+  if (topArea) {
+    return {
+      label: topArea.length > 44 ? `${topArea.slice(0, 41)}…` : topArea,
+      focusArea: topArea.slice(0, 180),
+      categoryKey: null,
+      score: null,
+      preferredRoundType: null,
+    };
+  }
+
+  return null;
+}

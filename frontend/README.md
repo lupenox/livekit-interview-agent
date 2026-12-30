@@ -11,7 +11,7 @@ Next.js renders the MockMate UI and hosts the server routes that talk to SQLite,
 - Load scorecards and attempt history (`/api/runs`)
 - Check provider credit health (`/api/credits`)
 
-It does not replace the Python interview agent. Spoken interview control, stage transitions, and scorecard grading live in `agent.py`. Plan research lives in `research.py`. Both processes share `data/interviews.db` with this app through `frontend/lib/db.ts`.
+It does not replace the Python interview agent. Spoken interview control, stage transitions, and scorecard grading live in `agent.py`. Plan research lives in `research.py`. Both processes use a separate database for each beta member. Follow the [Auth0 and invitation setup](../PRIVATE_BETA.md) first.
 
 The UI flow is:
 
@@ -28,12 +28,12 @@ From the repository root:
 
 ```bash
 cd frontend
-cp .env.example .env.local
+test -f .env.local || cp .env.example .env.local
 npm install
 npm run dev
 ```
 
-Use Node.js 22 or newer. The API routes open SQLite with Node’s built-in `node:sqlite` module.
+Use Node.js 24 LTS or newer. The API routes open SQLite with Node’s built-in `node:sqlite` module.
 
 Fill `.env.local` with the LiveKit credentials and the provider keys used by the in-interview budget monitor:
 
@@ -57,24 +57,30 @@ source .venv/bin/activate
 python agent.py dev
 ```
 
-Then open `http://localhost:3000`, research or reopen a saved plan, and start the voice interview.
+Then open `http://localhost:3000`, sign in, activate your invitation, research or reopen a saved plan, and start the voice interview.
 
 ## API routes
 
 | Route | Role |
 | --- | --- |
-| `GET /api/plans` | List saved plans with attempt counts and best/latest scores |
+| `GET /api/providers` | List supported spoken-interview providers/models (`Groq`, `xAI Grok 4.7/4.6`, `Gemini 4 Neon/Carbon/Helium`) and boolean server key readiness (never secrets) |
+| `GET /api/plans` | List saved plans with attempt counts and best/latest scores for the signed-in member |
 | `POST /api/plans` | Research a new plan, or return a 14-day cached plan. Accepts JSON or multipart form data with an optional `.pdf` / `.txt` / `.md` résumé (10 MB max). Pass `forceRefresh: true` to skip the cache. |
-| `POST /api/token` | Verify the plan, create an `in_progress` run, and return a 90-minute LiveKit token with compact metadata (`planId`, `runId`, role, difficulty, experience level, rounds, company) |
-| `GET /api/runs?runId=` | Fetch one run/scorecard. The post-interview screen polls this until grading finishes. |
-| `GET /api/runs?planId=` | List attempts for one saved plan |
-| `GET /api/credits` | Server-side ElevenLabs, Deepgram, and Groq quota health |
+| `POST /api/token` | Verify plan & provider key availability, create an `in_progress` run (with selected model & optional drill focus), and return a five-minute mic-only LiveKit token (`canPublishData: false`) with compact metadata (`< 1 KiB`) |
+| `GET /api/runs?runId=` | Fetch one run/scorecard (including category sub-scores and verbatim transcript) for the signed-in member |
+| `GET /api/runs?planId=` | List attempts for one saved plan owned by the signed-in member |
+| `GET /api/stats` | Readiness & overall trends, weakest-skill tracker, difficulty/experience breakdowns, study streak, weekly sessions, and rounds completed |
+| `GET /api/history/export` | Download the signed-in member's plans, runs, and display alias as JSON (zero secrets or audio) |
+| `POST /api/history/import` | Validate and import a JSON history bundle into the signed-in member's DB using fresh server-generated UUIDs |
+| `GET /api/leaderboard` | Personal bests and segmented Weekly/All-Time local-first boards (1-round sprints vs. 4-round gauntlets; never audio or transcripts) |
+| `GET/PATCH /api/settings` | Read or update the signed-in member's optional local display alias |
+| `GET /api/credits` | Administrator-only provider quota health |
 
 `/api/plans` requires `.venv/bin/python` at the repository root. If that interpreter is missing, research fails with a clear server error.
 
 ## API budget monitor
 
-The interview header includes an API budget menu that refreshes once per minute through the server-side `/api/credits` endpoint. It displays:
+For administrators, the interview header includes an API budget menu that refreshes once per minute through the server-side `/api/credits` endpoint. It displays:
 
 - ElevenLabs characters remaining in the current subscription period
 - Deepgram project balance
@@ -96,6 +102,7 @@ The credits route currently reports Groq rate-limit headroom. It does not query 
 ```bash
 npm run lint
 npm run build
+npm run test:beta
 ```
 
 ## Architecture
@@ -117,4 +124,4 @@ Scorecard persisted to SQLite  →  /api/runs  →  post-interview UI
 
 ## Production note
 
-The token and plan routes are suitable for local development and portfolio demos. Add authentication and rate limiting before exposing them as a public service. `/api/plans` shells out to a local Python process and writes to a local SQLite file, so it is not a multi-tenant production planner as currently built. The credits route does not expose secret keys, but it does expose account usage information and should also be protected for a public deployment.
+All interview routes check active beta membership. Keep the Next.js server, research subprocess and voice worker on one host with private persistent storage. Read [the deployment checklist](../PRIVATE_BETA.md) before opening access.

@@ -58,7 +58,8 @@ class _AgentSession:
         self.updated_agent = None
         self.__class__.instances.append(self)
 
-    async def start(self, *, agent, room):
+    async def start(self, *, agent, room, record=True):
+        self.record = record
         self.started_with = {"agent": agent, "room": room}
 
     def update_agent(self, agent):
@@ -291,7 +292,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         spoken = past.session.say.await_args.args[0]
         self.assertIn("wraps up our mock interview", spoken)
 
-    async def test_entrypoint_builds_expected_voice_pipeline(self):
+    async def test_console_entrypoint_builds_expected_voice_pipeline(self):
         room = object()
         ctx = types.SimpleNamespace(room=room)
         env = {
@@ -301,7 +302,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.dict(os.environ, env, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(self.stubs.vad_class.calls, 1)
         self.assertEqual(
@@ -351,7 +352,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
             session.kwargs["turn_handling"]["preemptive_generation"]["enabled"]
         )
 
-    async def test_entrypoint_fails_before_provider_setup_when_key_is_missing(self):
+    async def test_console_entrypoint_fails_before_provider_setup_when_key_is_missing(self):
         ctx = types.SimpleNamespace(room=object())
         env = {
             "GROQ_API_KEY": "groq-test-key",
@@ -360,7 +361,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(os.environ, env, clear=True):
             with self.assertRaisesRegex(RuntimeError, "Missing ELEVENLABS_API_KEY"):
-                await self.agent.entrypoint(ctx)
+                await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(self.stubs.session_class.instances, [])
 
@@ -400,7 +401,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Staff Backend Engineer", intro.instructions)
         self.assertIn("Staff Backend Engineer", past.instructions)
 
-    async def test_entrypoint_connects_and_waits_for_participant_metadata(self):
+    async def test_console_entrypoint_connects_and_waits_for_participant_metadata(self):
         participant = types.SimpleNamespace(metadata='{"targetRole": "ML Systems Engineer"}')
         room = types.SimpleNamespace(metadata="", remote_participants={})
         ctx = types.SimpleNamespace(
@@ -415,7 +416,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.dict(os.environ, env, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         ctx.connect.assert_awaited_once()
         ctx.wait_for_participant.assert_awaited_once()
@@ -478,7 +479,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
             self.agent.InterviewStage.SCORING_FEEDBACK, "scoring_feedback"
         )
 
-    async def test_entrypoint_passes_optional_elevenlabs_voice_and_model_from_env(self):
+    async def test_console_entrypoint_passes_optional_elevenlabs_voice_and_model_from_env(self):
         ctx = types.SimpleNamespace(room=object())
         env = {
             "GROQ_API_KEY": "groq-test-key",
@@ -489,7 +490,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.dict(os.environ, env, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(
             self.stubs.elevenlabs_tts.calls,
@@ -502,7 +503,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_entrypoint_omits_elevenlabs_voice_id_when_unset_or_blank(self):
+    async def test_console_entrypoint_omits_elevenlabs_voice_id_when_unset_or_blank(self):
         ctx = types.SimpleNamespace(room=object())
         env = {
             "GROQ_API_KEY": "groq-test-key",
@@ -513,7 +514,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.dict(os.environ, env, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(
             self.stubs.elevenlabs_tts.calls,
@@ -526,7 +527,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("voice_id", self.stubs.elevenlabs_tts.calls[0])
 
-    async def test_entrypoint_builds_grok_pipeline_with_xai_api_key_without_groq_key(self):
+    async def test_console_entrypoint_builds_grok_pipeline_with_xai_api_key_without_groq_key(self):
         ctx = types.SimpleNamespace(room=object())
         env = {
             "LLM_PROVIDER": "grok",
@@ -536,7 +537,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.dict(os.environ, env, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(
             self.stubs.groq_llm.calls,
@@ -556,7 +557,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(started_agent.ctx.llm_provider, "grok")
         self.assertIn(self.agent.GROK_VOICE_BEHAVIOR_NOTE, started_agent.instructions)
 
-    async def test_entrypoint_supports_xai_alias_grok_key_alias_and_model_overrides(self):
+    async def test_console_entrypoint_supports_xai_alias_grok_key_alias_and_model_overrides(self):
         ctx = types.SimpleNamespace(room=object())
         env = {
             "LLM_PROVIDER": "  XAI  ",
@@ -567,7 +568,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.dict(os.environ, env, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(
             self.stubs.groq_llm.calls[-1],
@@ -593,7 +594,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
             "ELEVENLABS_API_KEY": "elevenlabs-test-key",
         }
         with patch.dict(os.environ, env_xai_model, clear=True):
-            await self.agent.entrypoint(ctx)
+            await self.agent.console_entrypoint(ctx)
 
         self.assertEqual(
             self.stubs.groq_llm.calls[-1],
@@ -610,7 +611,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(resolved, self.agent.LLMProvider.GROQ)
         self.assertEqual(resolved, "groq")
 
-    async def test_entrypoint_fails_fast_on_invalid_llm_provider_before_connect_or_setup(self):
+    async def test_console_entrypoint_fails_fast_on_invalid_llm_provider_before_connect_or_setup(self):
         ctx = types.SimpleNamespace(
             room=object(),
             connect=AsyncMock(),
@@ -625,14 +626,14 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(os.environ, env, clear=True):
             with self.assertRaisesRegex(RuntimeError, r"groq.*grok"):
-                await self.agent.entrypoint(ctx)
+                await self.agent.console_entrypoint(ctx)
 
         ctx.connect.assert_not_awaited()
         ctx.wait_for_participant.assert_not_awaited()
         self.assertEqual(self.stubs.vad_class.calls, 0)
         self.assertEqual(self.stubs.session_class.instances, [])
 
-    async def test_entrypoint_grok_fails_fast_when_xai_key_missing_before_connect(self):
+    async def test_console_entrypoint_grok_fails_fast_when_xai_key_missing_before_connect(self):
         ctx = types.SimpleNamespace(
             room=object(),
             connect=AsyncMock(),
@@ -647,7 +648,7 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(os.environ, env, clear=True):
             with self.assertRaisesRegex(RuntimeError, "Missing XAI_API_KEY"):
-                await self.agent.entrypoint(ctx)
+                await self.agent.console_entrypoint(ctx)
 
         ctx.connect.assert_not_awaited()
         ctx.wait_for_participant.assert_not_awaited()
@@ -745,10 +746,13 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
                 "round_4_behavioral",
             ),
         )
-        self.assertEqual(tuple(self.agent.LLMProvider), ("groq", "grok"))
+        self.assertEqual(tuple(self.agent.LLMProvider), ("groq", "grok", "gemini"))
         self.assertEqual(
             self.agent.LLM_PROVIDER_ALIASES,
-            {"xai": self.agent.LLMProvider.GROK},
+            {
+                "xai": self.agent.LLMProvider.GROK,
+                "google": self.agent.LLMProvider.GEMINI,
+            },
         )
 
         # Registry completeness: every LLMProvider has a frozen LLMProviderConfig
@@ -783,10 +787,106 @@ class AgentConfigurationTests(unittest.IsolatedAsyncioTestCase):
         )
 
         # Unknown providers fail fast in helper lookups too
-        with self.assertRaisesRegex(RuntimeError, r"groq.*grok"):
+        with self.assertRaisesRegex(RuntimeError, r"groq.*grok.*gemini"):
             self.agent._load_api_keys("unknown-provider")
-        with self.assertRaisesRegex(RuntimeError, r"groq.*grok"):
+        with self.assertRaisesRegex(RuntimeError, r"groq.*grok.*gemini"):
             self.agent._build_llm("unknown-provider", {"llm": "key"})
+
+    async def test_console_entrypoint_supports_gemini_provider_and_per_session_model_override(self):
+        participant = types.SimpleNamespace(
+            metadata=json.dumps(
+                {
+                    "targetRole": "AI Engineer",
+                    "llmProvider": "gemini",
+                    "llmModel": "gemini-4-carbon",
+                }
+            )
+        )
+        room = types.SimpleNamespace(metadata="", remote_participants={})
+        ctx = types.SimpleNamespace(
+            room=room,
+            connect=AsyncMock(),
+            wait_for_participant=AsyncMock(return_value=participant),
+        )
+        env = {
+            "GROQ_API_KEY": "groq-default-key",
+            "GEMINI_API_KEY": "gemini-test-key",
+            "DEEPGRAM_API_KEY": "deepgram-test-key",
+            "ELEVENLABS_API_KEY": "elevenlabs-test-key",
+        }
+
+        with patch.dict(os.environ, env, clear=True):
+            await self.agent.console_entrypoint(ctx)
+
+        self.assertEqual(
+            self.stubs.groq_llm.calls[-1],
+            {
+                "model": "gemini-4-carbon",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "api_key": "gemini-test-key",
+            },
+        )
+        session = self.stubs.session_class.instances[-1]
+        started_agent = session.started_with["agent"]
+        self.assertIs(started_agent.ctx.llm_provider, self.agent.LLMProvider.GEMINI)
+        self.assertEqual(started_agent.ctx.llm_model, "gemini-4-carbon")
+        self.assertIn(self.agent.GEMINI_VOICE_BEHAVIOR_NOTE, started_agent.instructions)
+
+        # Missing GEMINI_API_KEY when session requests Gemini raises clear RuntimeError
+        missing_env = {
+            "GROQ_API_KEY": "groq-default-key",
+            "DEEPGRAM_API_KEY": "deepgram-test-key",
+            "ELEVENLABS_API_KEY": "elevenlabs-test-key",
+        }
+        with patch.dict(os.environ, missing_env, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "Missing GEMINI_API_KEY"):
+                await self.agent.console_entrypoint(ctx)
+
+    async def test_google_alias_and_grok_4_6_session_override(self):
+        participant = types.SimpleNamespace(
+            metadata=json.dumps({"llmProvider": "grok", "llmModel": "grok-4.6"})
+        )
+        ctx = types.SimpleNamespace(
+            room=types.SimpleNamespace(metadata="", remote_participants={}),
+            connect=AsyncMock(),
+            wait_for_participant=AsyncMock(return_value=participant),
+        )
+        env = {
+            "XAI_API_KEY": "xai-key-46",
+            "DEEPGRAM_API_KEY": "deepgram-test-key",
+            "ELEVENLABS_API_KEY": "elevenlabs-test-key",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            await self.agent.console_entrypoint(ctx)
+        self.assertEqual(
+            self.stubs.groq_llm.calls[-1],
+            {
+                "model": "grok-4.6",
+                "base_url": "https://api.x.ai/v1",
+                "api_key": "xai-key-46",
+            },
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_PROVIDER": "google",
+                "GOOGLE_API_KEY": "google-alias-key",
+                "GEMINI_MODEL": "gemini-helium",
+                "DEEPGRAM_API_KEY": "deepgram-test-key",
+                "ELEVENLABS_API_KEY": "elevenlabs-test-key",
+            },
+            clear=True,
+        ):
+            await self.agent.console_entrypoint(types.SimpleNamespace(room=object()))
+        self.assertEqual(
+            self.stubs.groq_llm.calls[-1],
+            {
+                "model": "gemini-helium",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "api_key": "google-alias-key",
+            },
+        )
 
 
 def _make_sample_plan(
@@ -979,7 +1079,7 @@ class DynamicInterviewRunnerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.agent._extract_session_config(bad_room), {})
 
-    async def test_entrypoint_hydrates_saved_plan_from_sqlite_and_launches_dynamic_agent(self):
+    async def test_console_entrypoint_hydrates_saved_plan_from_sqlite_and_launches_dynamic_agent(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "test.db"
             plan = _make_sample_plan(
@@ -1023,7 +1123,7 @@ class DynamicInterviewRunnerTests(unittest.IsolatedAsyncioTestCase):
             }
 
             with patch.dict(os.environ, env, clear=True):
-                await self.agent.entrypoint(ctx)
+                await self.agent.console_entrypoint(ctx)
 
             session = self.stubs.session_class.instances[-1]
             started_agent = session.started_with["agent"]
@@ -1062,7 +1162,7 @@ class DynamicInterviewRunnerTests(unittest.IsolatedAsyncioTestCase):
                 wait_for_participant=AsyncMock(return_value=missing_participant),
             )
             with patch.dict(os.environ, env, clear=True):
-                await self.agent.entrypoint(missing_ctx)
+                await self.agent.console_entrypoint(missing_ctx)
 
             fallback_agent = self.stubs.session_class.instances[-1].started_with["agent"]
             self.assertIsInstance(fallback_agent, self.agent.SelfIntroductionAgent)
@@ -1404,6 +1504,253 @@ class DynamicInterviewRunnerTests(unittest.IsolatedAsyncioTestCase):
             assert saved_run.scorecard is not None
             self.assertEqual(saved_run.scorecard.overall_score, 0)
             self.assertTrue(saved_run.scorecard.next_steps)
+
+    async def test_data_channel_publishes_stage_progress_on_enter_advance_timeout_and_complete(self):
+        published: list[tuple[dict, dict]] = []
+
+        async def fake_publish(data, **kwargs):
+            published.append((json.loads(data.decode("utf-8")), kwargs))
+
+        room = types.SimpleNamespace(
+            local_participant=types.SimpleNamespace(publish_data=AsyncMock(side_effect=fake_publish))
+        )
+        plan = _make_sample_plan(plan_id="plan-dc-1", recommended_rounds=2)
+        ctx = self.agent.InterviewContext(
+            target_role=plan.role,
+            company=plan.company,
+            room=room,
+            difficulty=self.agent.Difficulty.MEDIUM,
+            llm_provider=self.agent.LLMProvider.GROQ,
+            plan=plan,
+            plan_id=plan.id,
+            max_rounds=2,
+            api_keys={"llm": "super-secret-api-key-never-leak"},
+        )
+
+        # Enter Round 1 Stage 1
+        s00 = self.agent.DynamicInterviewStageAgent(ctx)
+        s00.session = types.SimpleNamespace(say=AsyncMock(), update_agent=AsyncMock())
+        with patch.object(s00, "_start_stage_timer"):
+            await s00.on_enter()
+
+        # Advance via tool to Round 1 Stage 2
+        s01, _ = await s00.advance_stage(_RunContext(), candidate_summary="Good intro.")
+        s01.session = types.SimpleNamespace(say=AsyncMock(), update_agent=AsyncMock())
+
+        # Advance via timeout to Round 2 Stage 1
+        ctx.stage_start_time = 10.0
+        with (
+            patch.object(self.agent.asyncio, "sleep", new=AsyncMock()),
+            patch.object(self.agent.time, "time", return_value=200.0),
+        ):
+            await s01._timeout_watcher(90)
+        s10 = s01.session.update_agent.await_args.args[0]
+        s10.session = types.SimpleNamespace(say=AsyncMock())
+
+        # Complete interview on final stage
+        fake_scorecard_json = json.dumps(
+            {
+                "overall_score": 82,
+                "readiness_score": 80,
+                "strengths": ["Clear structure"],
+                "areas_to_improve": ["Add metrics"],
+                "next_steps": ["Practice evals"],
+            }
+        )
+        fake_client = _make_fake_openai_client(response_text=fake_scorecard_json)
+        with patch.object(self.agent, "AsyncOpenAI", return_value=fake_client):
+            await s10.advance_stage(_RunContext(), candidate_summary="Solid ML round.")
+
+        events = [payload["event"] for payload, _ in published]
+        self.assertEqual(events, ["enter", "advance", "timeout", "scoring", "complete"])
+
+        for payload, kwargs in published:
+            self.assertEqual(kwargs.get("topic"), self.agent.STAGE_PROGRESS_TOPIC)
+            self.assertIs(kwargs.get("reliable"), True)
+            self.assertIn("current_round", payload)
+            self.assertIn("total_rounds", payload)
+            self.assertIn("current_stage", payload)
+            self.assertIn("stage_title", payload)
+            # No secrets ever leaked into data channel
+            self.assertNotIn("super-secret-api-key-never-leak", json.dumps(payload))
+
+        self.assertEqual(published[0][0]["current_round"], 1)
+        self.assertEqual(published[0][0]["total_rounds"], 2)
+        self.assertEqual(published[0][0]["stage_title"], "Self Introduction")
+        self.assertEqual(published[1][0]["stage_title"], "Past Project Deep Dive")
+        self.assertEqual(published[2][0]["current_round"], 2)
+        self.assertEqual(published[2][0]["stage_title"], "Transformer & Eval Mechanics")
+        self.assertEqual(published[-1][0]["status"], "completed")
+
+    async def test_verbatim_transcript_capture_grades_and_persists_without_audio(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "transcript.db"
+            plan = _make_sample_plan(plan_id="plan-tx-1", recommended_rounds=1)
+            plan.rounds = [
+                models.RoundBlueprint(
+                    round_type=models.InterviewRound.INTRO,
+                    title="Intro Round",
+                    rationale="Test transcript capture",
+                    stages=[plan.rounds[0].stages[0]],
+                )
+            ]
+            conn = db.connect(db_path)
+            try:
+                db.migrate(conn)
+                db.save_plan(conn, plan)
+                run = db.create_run(conn, plan.id, models.Difficulty.MEDIUM, run_id="run-tx-1")
+            finally:
+                conn.close()
+
+            listeners: dict[str, list] = {}
+
+            def fake_on(event_name, callback):
+                listeners.setdefault(event_name, []).append(callback)
+
+            session = types.SimpleNamespace(on=fake_on, say=AsyncMock())
+            interview_ctx = self.agent.InterviewContext(
+                target_role=plan.role,
+                company=plan.company,
+                difficulty=self.agent.Difficulty.MEDIUM,
+                llm_provider=self.agent.LLMProvider.GROQ,
+                plan=plan,
+                plan_id=plan.id,
+                run_id=run.id,
+                max_rounds=1,
+                api_keys={"llm": "groq-test-key"},
+            )
+            stage_agent = self.agent.DynamicInterviewStageAgent(interview_ctx)
+            stage_agent.session = session
+            self.agent._attach_transcript_listeners(session, interview_ctx)
+
+            # Simulate LiveKit conversation_item_added events (user + assistant + ignored handoff)
+            cb = listeners["conversation_item_added"][0]
+            cb(
+                types.SimpleNamespace(
+                    item=types.SimpleNamespace(
+                        role="assistant",
+                        text_content=lambda: "Walk me through your hybrid RAG architecture.",
+                    )
+                )
+            )
+            cb(
+                types.SimpleNamespace(
+                    item=types.SimpleNamespace(
+                        role="user",
+                        text_content="We combined BM25 with cosine dense retrieval and cut p95 to 180ms.",
+                    )
+                )
+            )
+            # Non-dialogue event ignored
+            cb(types.SimpleNamespace(item=types.SimpleNamespace(role="system", text_content="ignored")))
+
+            self.assertEqual(len(interview_ctx.verbatim_transcript), 2)
+
+            fake_scorecard = json.dumps(
+                {
+                    "overall_score": 89,
+                    "readiness_score": 87,
+                    "strengths": ["Concrete latency metrics"],
+                    "areas_to_improve": ["Discuss index refresh strategy"],
+                    "next_steps": ["Drill retrieval failure modes"],
+                }
+            )
+            fake_client = _make_fake_openai_client(response_text=fake_scorecard)
+
+            with (
+                patch.dict(os.environ, {"INTERVIEW_DB_PATH": str(db_path)}, clear=True),
+                patch.object(self.agent, "AsyncOpenAI", return_value=fake_client),
+            ):
+                await stage_agent.advance_stage(
+                    _RunContext(),
+                    candidate_summary="Strong RAG explanation with latency numbers.",
+                )
+
+            # Grading prompt received the verbatim candidate transcript AND stage summaries
+            sent_messages = fake_client.recorded_calls[0]["messages"]
+            self.assertIn("Verbatim Interview Transcript:", sent_messages[1]["content"])
+            self.assertIn("cut p95 to 180ms", sent_messages[1]["content"])
+            self.assertIn("Stage Notes & Candidate Summaries:", sent_messages[1]["content"])
+
+            conn = db.connect(db_path)
+            try:
+                saved = db.get_run(conn, run.id)
+                raw_row = conn.execute(
+                    "SELECT transcript_json, stage_summaries_json FROM interview_runs WHERE id = ?",
+                    (run.id,),
+                ).fetchone()
+            finally:
+                conn.close()
+
+            assert saved is not None
+            self.assertEqual(len(saved.transcript), 2)
+            self.assertEqual(saved.transcript[0].role, "assistant")
+            self.assertIn("180ms", saved.transcript[1].text)
+            self.assertEqual(saved.transcript[1].stage_title, "Self Introduction")
+            self.assertEqual(len(saved.stage_summaries), 1)
+            self.assertIn("Strong RAG explanation", saved.transcript_summary)
+            # No audio keys persisted
+            self.assertNotIn("audio", raw_row["transcript_json"].lower())
+
+    async def test_category_scores_parsing_and_focused_drill_round_targeting(self):
+        # 1) Category sub-scores parsed and clamped from grading output
+        raw_json = json.dumps(
+            {
+                "overall_score": 83,
+                "readiness_score": 79,
+                "category_scores": {
+                    "technical_depth": 91.6,
+                    "ai_system_design": 62,
+                    "communication_structure": 88,
+                    "debugging_problem_solving": 105,
+                    "ownership_impact": -5,
+                },
+                "strengths": ["Strong ML fundamentals"],
+                "areas_to_improve": ["Latency SLO math"],
+                "next_steps": ["Drill AI system design"],
+            }
+        )
+        parsed = self.agent._parse_scorecard_response(raw_json)
+        self.assertIsNotNone(parsed.category_scores)
+        assert parsed.category_scores is not None
+        self.assertEqual(parsed.category_scores.technical_depth, 92)
+        self.assertEqual(parsed.category_scores.ai_system_design, 62)
+        self.assertEqual(parsed.category_scores.debugging_problem_solving, 100)
+        self.assertEqual(parsed.category_scores.ownership_impact, 0)
+
+        # 2) Legacy response without category_scores remains valid (category_scores=None)
+        legacy = self.agent._parse_scorecard_response(
+            '{"overall_score": 75, "readiness_score": 72, "strengths": [], "areas_to_improve": [], "next_steps": []}'
+        )
+        self.assertIsNone(legacy.category_scores)
+
+        # 3) Focused drill starts on requested round index and injects FOCUSED DRILL TARGET
+        plan = _make_sample_plan(plan_id="plan-drill-1", recommended_rounds=3)
+        drill_ctx = self.agent._build_interview_context(
+            session_config={
+                "planId": plan.id,
+                "totalRounds": 1,
+                "startRoundIndex": 2,
+                "focusArea": "AI System Design & Trade-offs — Latency SLO math",
+            },
+            room=object(),
+            llm_provider=self.agent.LLMProvider.GROQ,
+            api_keys={"llm": "test"},
+        )
+        # Attach plan directly to verify _active_rounds and DynamicInterviewStageAgent behavior
+        drill_ctx.plan = plan
+        drill_ctx.start_round_index = 2
+        drill_ctx.max_rounds = 1
+        drill_ctx.focus_area = "AI System Design & Trade-offs — Latency SLO math"
+
+        active = self.agent._active_rounds(drill_ctx)
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0].round_type, models.InterviewRound.SYSTEM_DESIGN)
+
+        drill_agent = self.agent.DynamicInterviewStageAgent(drill_ctx, round_index=0, stage_index=0)
+        self.assertIn("FOCUSED DRILL TARGET", drill_agent.instructions)
+        self.assertIn("Latency SLO math", drill_agent.instructions)
+        self.assertIn("focused drill", drill_agent._build_entry_greeting().lower())
 
 
 if __name__ == "__main__":

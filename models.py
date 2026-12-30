@@ -76,10 +76,12 @@ class ExperienceLevel(StrEnum):
 class LLMProvider(StrEnum):
     GROQ = "groq"
     GROK = "grok"
+    GEMINI = "gemini"
 
 
 LLM_PROVIDER_ALIASES: dict[str, LLMProvider] = {
     "xai": LLMProvider.GROK,
+    "google": LLMProvider.GEMINI,
 }
 
 
@@ -116,6 +118,18 @@ DIFFICULTY_MODIFIERS: dict[Difficulty, str] = {
 # ── Scorecard & Research Blueprints (Pydantic v2, strict extra="forbid") ─────
 
 
+class CategoryScores(BaseModel):
+    """Granular 0-100 rubric breakdown across five AI engineering dimensions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    technical_depth: int = Field(default=0, ge=0, le=100)
+    ai_system_design: int = Field(default=0, ge=0, le=100)
+    communication_structure: int = Field(default=0, ge=0, le=100)
+    debugging_problem_solving: int = Field(default=0, ge=0, le=100)
+    ownership_impact: int = Field(default=0, ge=0, le=100)
+
+
 class InterviewScorecard(BaseModel):
     """End-of-interview evaluation rubric (strict Pydantic v2 model)."""
 
@@ -123,6 +137,7 @@ class InterviewScorecard(BaseModel):
 
     overall_score: int = Field(default=0, ge=0, le=100)
     readiness_score: int = Field(default=0, ge=0, le=100)
+    category_scores: CategoryScores | None = None
     strengths: list[str] = Field(default_factory=list)
     areas_to_improve: list[str] = Field(default_factory=list)
     next_steps: list[str] = Field(default_factory=list)
@@ -186,6 +201,34 @@ class InterviewPlan(BaseModel):
     expires_at: str
 
 
+class TranscriptTurn(BaseModel):
+    """Single verbatim text turn spoken during a voice interview (never audio)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"]
+    text: str
+    timestamp: str = ""
+    round_index: int = Field(default=1, ge=1)
+    stage: str = ""
+    stage_title: str = ""
+
+
+class StageSummaryNote(BaseModel):
+    """Structured per-stage interviewer summary note recorded on stage transition."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    round_index: int = Field(default=1, ge=1)
+    round_title: str = ""
+    round_type: str = ""
+    stage_index: int = Field(default=1, ge=1)
+    stage: str = ""
+    stage_title: str = ""
+    ended_by: str = ""
+    summary: str = ""
+
+
 class InterviewRunRecord(BaseModel):
     """Single practice attempt tied to an InterviewPlan."""
 
@@ -197,11 +240,20 @@ class InterviewRunRecord(BaseModel):
     status: Literal["in_progress", "completed", "abandoned"]
     scorecard: InterviewScorecard | None = None
     transcript_summary: str = ""
+    transcript: list[TranscriptTurn] = Field(default_factory=list)
+    stage_summaries: list[StageSummaryNote] = Field(default_factory=list)
     started_at: str
     completed_at: str | None = None
+    llm_provider: str | None = None
+    llm_model: str | None = None
+    total_rounds: int = Field(default=1, ge=1, le=4)
+    rounds_completed: int = Field(default=0, ge=0, le=4)
+    focus_area: str | None = None
+    rubric_version: str = "v1"
 
 
 __all__ = [
+    "CategoryScores",
     "DIFFICULTY_MODIFIERS",
     "Difficulty",
     "ExperienceLevel",
@@ -216,4 +268,6 @@ __all__ = [
     "ResearchedInterviewPlan",
     "RoundBlueprint",
     "StageBlueprint",
+    "StageSummaryNote",
+    "TranscriptTurn",
 ]

@@ -14,12 +14,15 @@
 
 import { useMemo } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   BookOpen,
   Building2,
   CheckCircle2,
   Clock,
+  Cpu,
+  Crosshair,
   ExternalLink,
   FileText,
   Flame,
@@ -30,6 +33,7 @@ import {
   RefreshCw,
   Sliders,
   Sparkles,
+  X,
 } from 'lucide-react';
 
 import {
@@ -39,6 +43,8 @@ import {
   ROUND_TYPE_LABELS,
   type Difficulty,
   type InterviewPlan,
+  type LLMProviderCatalogItem,
+  type LLMProviderId,
 } from '@/lib/types';
 
 // ── Formatting Helpers ───────────────────────────────────────────────────────
@@ -81,6 +87,16 @@ type PlanPreviewProps = {
   onDifficultyChange: (difficulty: Difficulty) => void;
   totalRounds: number;
   onTotalRoundsChange: (rounds: number) => void;
+  startRoundIndex?: number;
+  onStartRoundIndexChange?: (index: number) => void;
+  focusArea?: string;
+  onFocusAreaChange?: (value: string) => void;
+  onClearDrillFocus?: () => void;
+  providers: LLMProviderCatalogItem[];
+  selectedProvider: LLMProviderId;
+  selectedModel: string;
+  onProviderChange: (provider: LLMProviderId) => void;
+  onModelChange: (model: string) => void;
   isRefreshing: boolean;
   isStarting: boolean;
   error: string;
@@ -98,6 +114,16 @@ export function PlanPreview({
   onDifficultyChange,
   totalRounds,
   onTotalRoundsChange,
+  startRoundIndex = 0,
+  onStartRoundIndexChange,
+  focusArea = '',
+  onFocusAreaChange,
+  onClearDrillFocus,
+  providers,
+  selectedProvider,
+  selectedModel,
+  onProviderChange,
+  onModelChange,
   isRefreshing,
   isStarting,
   error,
@@ -106,12 +132,16 @@ export function PlanPreview({
   onBackToForm,
 }: PlanPreviewProps) {
   const maxRounds = Math.max(1, plan.rounds.length);
-  const effectiveRounds = Math.max(1, Math.min(maxRounds, totalRounds));
+  const clampedStartIndex = Math.max(0, Math.min(maxRounds - 1, startRoundIndex));
+  const remainingRounds = Math.max(1, maxRounds - clampedStartIndex);
+  const effectiveRounds = Math.max(1, Math.min(remainingRounds, totalRounds));
   const difficultyIndex = Math.max(0, DIFFICULTY_LEVELS.indexOf(difficulty));
   const difficultyInfo = DIFFICULTY_META[difficulty];
+  const activeProviderEntry =
+    providers.find((item) => item.id === selectedProvider) ?? providers[0] ?? null;
 
   const { totalDurationSeconds, totalStages } = useMemo(() => {
-    const included = plan.rounds.slice(0, effectiveRounds);
+    const included = plan.rounds.slice(clampedStartIndex, clampedStartIndex + effectiveRounds);
     let duration = 0;
     let stages = 0;
     for (const round of included) {
@@ -121,7 +151,7 @@ export function PlanPreview({
       }
     }
     return { totalDurationSeconds: duration, totalStages: stages };
-  }, [plan.rounds, effectiveRounds]);
+  }, [plan.rounds, clampedStartIndex, effectiveRounds]);
 
   const hasResumeInsights =
     plan.resume_highlights.length > 0 || plan.resume_questions.length > 0;
@@ -139,7 +169,7 @@ export function PlanPreview({
         <div className="plan-top-actions">
           <span className={`status-badge ${cached ? 'badge-cached' : 'badge-fresh'}`}>
             <Sparkles size={13} />
-            {cached ? 'Loaded from local cache' : 'Fresh Grok 4.7 research'}
+            {cached ? 'Loaded from your history' : 'Fresh Grok 4.7 research'}
           </span>
 
           <button
@@ -201,6 +231,57 @@ export function PlanPreview({
           </div>
         </div>
       </header>
+
+      {/* ── Focused Drill Banner (when launched from Drill Weakest Area) ── */}
+      {focusArea.trim() ? (
+        <div className="glass-card drill-focus-banner">
+          <div className="drill-focus-header">
+            <div className="card-heading-title">
+              <Crosshair size={17} />
+              <span>Focused Drill Mode (1-Round Preset · Editable)</span>
+            </div>
+            {onClearDrillFocus ? (
+              <button
+                type="button"
+                className="ghost-button run-mini-button"
+                onClick={onClearDrillFocus}
+              >
+                <X size={14} />
+                <span>Clear Drill Focus</span>
+              </button>
+            ) : null}
+          </div>
+
+          <div className="drill-focus-controls">
+            <label className="compact-label drill-focus-input">
+              <span>Targeted weakness / drill focus</span>
+              <input
+                value={focusArea}
+                onChange={(event) => onFocusAreaChange?.(event.target.value)}
+                maxLength={180}
+                placeholder="e.g. AI System Design & Trade-offs — latency math"
+              />
+            </label>
+
+            {plan.rounds.length > 1 && onStartRoundIndexChange ? (
+              <label className="compact-label">
+                <span>Starting round</span>
+                <select
+                  value={clampedStartIndex}
+                  onChange={(event) => onStartRoundIndexChange(Number(event.target.value))}
+                  aria-label="Starting round for focused drill"
+                >
+                  {plan.rounds.map((round, index) => (
+                    <option key={`${round.round_type}-${index}`} value={index}>
+                      Round {index + 1}: {round.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       {/* ── Interactive Controls: Difficulty Slider + Rounds Selector ── */}
       <div className="controls-grid">
@@ -310,6 +391,86 @@ export function PlanPreview({
         </div>
       </div>
 
+      {/* ── Spoken Interview Model & Provider Selector ── */}
+      {providers.length > 0 ? (
+        <div className="glass-card model-selector-card">
+          <div className="card-heading">
+            <div className="card-heading-title">
+              <Cpu size={17} />
+              <span>Spoken Interview Model</span>
+            </div>
+            <span
+              className={`meta-pill ${
+                activeProviderEntry?.configured ? 'meta-pill-emerald' : 'meta-pill-warning'
+              }`}
+            >
+              {activeProviderEntry?.configured ? 'Ready' : 'API key missing'}
+            </span>
+          </div>
+
+          <div className="provider-tabs" role="radiogroup" aria-label="Voice interview LLM provider">
+            {providers.map((provider) => {
+              const isSelected = provider.id === selectedProvider;
+              return (
+                <button
+                  key={provider.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={isSelected}
+                  className={`provider-tab ${isSelected ? 'provider-tab-active' : ''} ${
+                    !provider.configured ? 'provider-tab-unconfigured' : ''
+                  }`}
+                  onClick={() => onProviderChange(provider.id)}
+                >
+                  <span
+                    className={`provider-dot ${
+                      provider.configured ? 'provider-dot-ready' : 'provider-dot-missing'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>{provider.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {activeProviderEntry ? (
+            <div className="model-selector-row">
+              <label className="model-select-label">
+                <span>Model</span>
+                <select
+                  value={selectedModel}
+                  onChange={(event) => onModelChange(event.target.value)}
+                  aria-label="Spoken interview model"
+                >
+                  {activeProviderEntry.models.map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {model.label}
+                      {model.note ? ` — ${model.note}` : ''} ({model.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <p className="control-description model-selector-hint">
+                Controls the live voice interviewer and scorecard grader for this run. Plan
+                research stays on Grok 4.7 web search.
+              </p>
+            </div>
+          ) : null}
+
+          {activeProviderEntry && !activeProviderEntry.configured ? (
+            <div className="provider-missing-banner" role="alert">
+              <AlertTriangle size={16} />
+              <span>
+                <strong>{activeProviderEntry.label}</strong> requires{' '}
+                <code>{activeProviderEntry.missingEnvHint}</code> on the server. Add it to{' '}
+                <code>.env</code> or select a configured provider before starting.
+              </span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* ── Rounds & Stages Breakdown ── */}
       <div className="glass-card section-card">
         <div className="card-heading">
@@ -318,14 +479,16 @@ export function PlanPreview({
             <span>Interview Loop Breakdown</span>
           </div>
           <small className="muted-caption">
-            First {effectiveRounds} {effectiveRounds === 1 ? 'round' : 'rounds'} active in this
-            session
+            {clampedStartIndex > 0
+              ? `Starting at Round ${clampedStartIndex + 1} (${effectiveRounds} ${effectiveRounds === 1 ? 'round' : 'rounds'} active)`
+              : `First ${effectiveRounds} ${effectiveRounds === 1 ? 'round' : 'rounds'} active in this session`}
           </small>
         </div>
 
         <div className="rounds-list">
           {plan.rounds.map((round, roundIndex) => {
-            const included = roundIndex < effectiveRounds;
+            const included =
+              roundIndex >= clampedStartIndex && roundIndex < clampedStartIndex + effectiveRounds;
             const roundDuration = round.stages.reduce((sum, st) => sum + st.duration_seconds, 0);
             return (
               <article
@@ -505,7 +668,12 @@ export function PlanPreview({
           <button
             type="button"
             className="primary-button launch-button"
-            disabled={isStarting || isRefreshing || !participantName.trim()}
+            disabled={
+              isStarting ||
+              isRefreshing ||
+              !participantName.trim() ||
+              Boolean(activeProviderEntry && !activeProviderEntry.configured)
+            }
             onClick={onStartInterview}
           >
             {isStarting ? (
@@ -515,7 +683,7 @@ export function PlanPreview({
               </>
             ) : (
               <>
-                <span>Start Voice Interview</span>
+                <span>{focusArea.trim() ? 'Start Focused Drill' : 'Start Voice Interview'}</span>
                 <ArrowRight size={19} />
               </>
             )}

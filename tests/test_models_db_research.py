@@ -33,6 +33,7 @@ if str(REPO_ROOT) not in sys.path:
 import db
 import models
 from models import (
+    CategoryScores,
     DIFFICULTY_MODIFIERS,
     Difficulty,
     ExperienceLevel,
@@ -47,6 +48,8 @@ from models import (
     ResearchedInterviewPlan,
     RoundBlueprint,
     StageBlueprint,
+    StageSummaryNote,
+    TranscriptTurn,
 )
 import research
 from resume_parser import extract_resume_text
@@ -226,8 +229,11 @@ class ModelsTests(unittest.TestCase):
             tuple(ExperienceLevel),
             ("intern", "new_grad", "entry_level", "junior", "mid_level", "senior"),
         )
-        self.assertEqual(tuple(LLMProvider), ("groq", "grok"))
-        self.assertEqual(LLM_PROVIDER_ALIASES, {"xai": LLMProvider.GROK})
+        self.assertEqual(tuple(LLMProvider), ("groq", "grok", "gemini"))
+        self.assertEqual(
+            LLM_PROVIDER_ALIASES,
+            {"xai": LLMProvider.GROK, "google": LLMProvider.GEMINI},
+        )
         self.assertEqual(set(INTERVIEW_ROUNDS), set(InterviewRound))
         self.assertEqual(set(DIFFICULTY_MODIFIERS), set(Difficulty))
         for diff, modifier in DIFFICULTY_MODIFIERS.items():
@@ -245,11 +251,14 @@ class ModelsTests(unittest.TestCase):
 
         # Strict extra="forbid" produces additionalProperties: false for xAI strict mode
         for model_cls in (
+            CategoryScores,
             StageBlueprint,
             RoundBlueprint,
             ResearchedInterviewPlan,
             InterviewPlan,
             InterviewScorecard,
+            TranscriptTurn,
+            StageSummaryNote,
             InterviewRunRecord,
         ):
             schema = to_strict_json_schema(model_cls)
@@ -258,6 +267,25 @@ class ModelsTests(unittest.TestCase):
         # Unknown fields rejected by strict models
         with self.assertRaises(ValidationError):
             InterviewScorecard(overall_score=80, unexpected_field="nope")  # type: ignore[call-arg]
+
+        # Legacy scorecards without category_scores validate cleanly; new scorecards store all 5
+        legacy_sc = InterviewScorecard.model_validate_json(
+            '{"overall_score": 77, "readiness_score": 74, "strengths": ["Clear"], "areas_to_improve": [], "next_steps": []}'
+        )
+        self.assertIsNone(legacy_sc.category_scores)
+
+        upgraded_sc = InterviewScorecard(
+            overall_score=84,
+            readiness_score=82,
+            category_scores=CategoryScores(
+                technical_depth=88,
+                ai_system_design=72,
+                communication_structure=90,
+                debugging_problem_solving=80,
+                ownership_impact=85,
+            ),
+        )
+        self.assertEqual(upgraded_sc.category_scores.ai_system_design, 72)
 
         # Duration & bounds validation
         with self.assertRaises(ValidationError):
@@ -294,7 +322,7 @@ class DatabaseTests(unittest.TestCase):
 
     def test_migrations_are_idempotent_and_wal_fk_enabled(self):
         first = db.migrate(self.conn)
-        self.assertEqual(first, ["001_initial_schema.sql"])
+        self.assertEqual(first, ["001_initial_schema.sql", "002_roadmap_features.sql"])
 
         second = db.migrate(self.conn)
         self.assertEqual(second, [])
@@ -408,9 +436,20 @@ class DatabaseTests(unittest.TestCase):
         )
 
         # Create 3 runs on newer_plan: 2 completed (score 88 then 79) + 1 in_progress
-        r1 = db.create_run(self.conn, newer_plan.id, Difficulty.MEDIUM, run_id="run-1")
+        r1 = db.create_run(
+            self.conn,
+            newer_plan.id,
+            Difficulty.MEDIUM,
+            run_id="run-1",
+            llm_provider="gemini",
+            llm_model="gemini-4-neon",
+            total_rounds=2,
+        )
         self.assertEqual(r1.status, "in_progress")
         self.assertIsNone(r1.scorecard)
+        self.assertEqual(r1.llm_provider, "gemini")
+        self.assertEqual(r1.llm_model, "gemini-4-neon")
+        self.assertEqual(r1.total_rounds, 2)
 
         sc1 = InterviewScorecard(
             overall_score=88,
@@ -424,13 +463,38 @@ class DatabaseTests(unittest.TestCase):
             r1.id,
             sc1,
             transcript_summary="Strong round 1 and 2.",
-            transcript=[{"stage": "self_introduction", "summary": "Concise intro"}],
+            transcript=[
+                {
+                    "role": "assistant",
+                    "text": "Tell me about your RAG project.",
+                    "timestamp": "2026-12-11T12:00:00.000Z",
+                    "round_index": 1,
+                    "stage": "self_introduction",
+                    "stage_title": "Self Introduction",
+                },
+                {
+                    "role": "user",
+                    "text": "I built a hybrid retrieval system with BM25 and dense vectors.",
+                    "timestamp": "2026-12-11T12:00:15.000Z",
+                    "round_index": 1,
+                    "stage": "self_introduction",
+                    "stage_title": "Self Introduction",
+                },
+            ],
+            stage_summaries=[{"round_index": 1, "stage": "self_introduction", "summary": "Concise intro"}],
+            rounds_completed=2,
         )
         self.assertIsNotNone(completed1)
         assert completed1 is not None
         self.assertEqual(completed1.status, "completed")
         self.assertEqual(completed1.scorecard, sc1)
         self.assertIsNotNone(completed1.completed_at)
+        self.assertEqual(len(completed1.transcript), 2)
+        self.assertEqual(completed1.transcript[0].role, "assistant")
+        self.assertEqual(completed1.transcript[1].role, "user")
+        self.assertEqual(len(completed1.stage_summaries), 1)
+        self.assertEqual(completed1.stage_summaries[0].summary, "Concise intro")
+        self.assertEqual(completed1.rounds_completed, 2)
 
         r2 = db.create_run(self.conn, newer_plan.id, Difficulty.GRILL_ME, run_id="run-2")
         sc2 = InterviewScorecard(
@@ -486,6 +550,14 @@ class DatabaseTests(unittest.TestCase):
             resolved = db.get_db_path()
         self.assertEqual(resolved, custom)
         self.assertTrue(custom.parent.is_dir())
+
+    def test_local_settings_roundtrip(self):
+        db.migrate(self.conn)
+        self.assertIsNone(db.get_setting(self.conn, "display_alias"))
+        db.set_setting(self.conn, "display_alias", "NeuralWolf")
+        self.assertEqual(db.get_setting(self.conn, "display_alias"), "NeuralWolf")
+        db.set_setting(self.conn, "display_alias", "MockMaster")
+        self.assertEqual(db.get_setting(self.conn, "display_alias"), "MockMaster")
 
 
 # ── Resume Parser Tests ──────────────────────────────────────────────────────

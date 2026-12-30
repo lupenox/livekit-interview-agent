@@ -22,6 +22,7 @@ import {
   ControlBar,
   LiveKitRoom,
   RoomAudioRenderer,
+  useDataChannel,
   useVoiceAssistant,
 } from '@livekit/components-react';
 import {
@@ -30,9 +31,14 @@ import {
   Award,
   Building2,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Cpu,
+  Crosshair,
   Flame,
   Layers,
   Loader2,
+  MessageSquareText,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -44,12 +50,16 @@ import {
 
 import { CreditsHealth } from './credits-health';
 import {
+  CATEGORY_SCORE_META,
   DIFFICULTY_META,
   EXPERIENCE_LEVEL_LABELS,
+  getWeakestDrillTarget,
   type ConnectionDetails,
   type Difficulty,
   type ExperienceLevel,
   type InterviewRunRecord,
+  type StageProgressEvent,
+  type WeakestDrillTarget,
 } from '@/lib/types';
 
 export type { ConnectionDetails };
@@ -67,8 +77,71 @@ const STATUS_COPY: Record<string, string> = {
 };
 
 const DEFAULT_STATUS_COPY = 'Interview in progress';
+const STAGE_PROGRESS_TOPIC = 'mockmate.stage';
 const SCORECARD_POLL_INTERVAL_MS = 2000;
 const SCORECARD_MAX_POLLS = 10;
+
+const STAGE_EVENT_LABELS: Record<StageProgressEvent['event'], string> = {
+  enter: 'Live',
+  advance: 'Advancing',
+  timeout: 'Moving on time',
+  scoring: 'Grading scorecard',
+  complete: 'Complete',
+};
+
+function parseStageProgress(payload: Uint8Array): StageProgressEvent | null {
+  try {
+    const raw = new TextDecoder().decode(payload);
+    const parsed = JSON.parse(raw) as Partial<StageProgressEvent>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.type !== 'stage_update' ||
+      typeof parsed.current_round !== 'number' ||
+      typeof parsed.total_rounds !== 'number' ||
+      typeof parsed.current_stage !== 'string' ||
+      typeof parsed.stage_title !== 'string'
+    ) {
+      return null;
+    }
+    const event =
+      parsed.event && parsed.event in STAGE_EVENT_LABELS ? parsed.event : 'enter';
+    return {
+      type: 'stage_update',
+      event,
+      current_round: Math.max(1, Math.round(parsed.current_round)),
+      total_rounds: Math.max(1, Math.round(parsed.total_rounds)),
+      round_title: typeof parsed.round_title === 'string' ? parsed.round_title : undefined,
+      current_stage: parsed.current_stage,
+      stage_title: parsed.stage_title,
+      stage_index:
+        typeof parsed.stage_index === 'number' && parsed.stage_index >= 1
+          ? Math.round(parsed.stage_index)
+          : undefined,
+      total_stages_in_round:
+        typeof parsed.total_stages_in_round === 'number' && parsed.total_stages_in_round >= 1
+          ? Math.round(parsed.total_stages_in_round)
+          : undefined,
+      status:
+        parsed.status === 'scoring' || parsed.status === 'completed' ? parsed.status : 'active',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function computeProgressPercent(progress: StageProgressEvent | null, fallbackRounds: number): number {
+  if (!progress) return 4;
+  if (progress.status === 'completed' || progress.event === 'complete') return 100;
+  if (progress.status === 'scoring' || progress.event === 'scoring') return 94;
+  const totalRounds = Math.max(1, progress.total_rounds || fallbackRounds);
+  const completedRounds = Math.max(0, Math.min(totalRounds - 1, progress.current_round - 1));
+  const stagesInRound = Math.max(1, progress.total_stages_in_round ?? 1);
+  const stageIdx = Math.max(1, Math.min(stagesInRound, progress.stage_index ?? 1));
+  const roundFraction = (stageIdx - 0.5) / stagesInRound;
+  const raw = ((completedRounds + roundFraction) / totalRounds) * 90;
+  return Math.max(6, Math.min(92, Math.round(raw)));
+}
 
 function formatElapsed(totalSeconds: number): string {
   const minutes = Math.floor(totalSeconds / 60).toString().padStart(2, '0');
@@ -89,37 +162,48 @@ function scoreTone(score: number): 'high' | 'mid' | 'low' {
 // ── Props ────────────────────────────────────────────────────────────────────
 
 type InterviewRoomProps = {
+  admin?: boolean;
   connection: ConnectionDetails;
   targetRole: string;
   company?: string | null;
   difficulty?: Difficulty;
   experienceLevel?: ExperienceLevel;
   totalRounds?: number;
+  llmModel?: string | null;
+  focusArea?: string | null;
   previousBestScore?: number | null;
   onPracticeAgain?: () => void;
+  onDrillWeakestArea?: (target: WeakestDrillTarget) => void;
   onLeave: () => void;
 };
 
 type InterviewExperienceProps = {
+  admin: boolean;
   targetRole: string;
   company?: string | null;
   difficulty: Difficulty;
   experienceLevel?: ExperienceLevel;
   totalRounds: number;
+  llmModel?: string | null;
+  focusArea?: string | null;
   onEndCall: () => void;
 };
 
 // ── Main Room Wrapper (Live Call -> Scorecard Handoff) ───────────────────────
 
 export function InterviewRoom({
+  admin = false,
   connection,
   targetRole,
   company = null,
   difficulty = 'medium',
   experienceLevel,
   totalRounds = 1,
+  llmModel = null,
+  focusArea = null,
   previousBestScore = null,
   onPracticeAgain,
+  onDrillWeakestArea,
   onLeave,
 }: InterviewRoomProps) {
   const [phase, setPhase] = useState<'live' | 'scorecard'>('live');
@@ -142,6 +226,7 @@ export function InterviewRoom({
         totalRounds={totalRounds}
         previousBestScore={previousBestScore}
         onPracticeAgain={onPracticeAgain ?? onLeave}
+        onDrillWeakestArea={onDrillWeakestArea}
         onLeave={onLeave}
       />
     );
@@ -159,11 +244,14 @@ export function InterviewRoom({
       className="livekit-shell"
     >
       <InterviewExperience
+        admin={admin}
         targetRole={targetRole}
         company={company}
         difficulty={difficulty}
         experienceLevel={experienceLevel}
         totalRounds={totalRounds}
+        llmModel={llmModel}
+        focusArea={focusArea}
         onEndCall={handleDisconnect}
       />
       <RoomAudioRenderer />
@@ -174,15 +262,26 @@ export function InterviewRoom({
 // ── Active Interview Stage ───────────────────────────────────────────────────
 
 function InterviewExperience({
+  admin,
   targetRole,
   company,
   difficulty,
   experienceLevel,
   totalRounds,
+  llmModel,
+  focusArea,
   onEndCall,
 }: InterviewExperienceProps) {
   const { state, audioTrack } = useVoiceAssistant();
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [stageProgress, setStageProgress] = useState<StageProgressEvent | null>(null);
+
+  useDataChannel(STAGE_PROGRESS_TOPIC, (message) => {
+    const parsed = parseStageProgress(message.payload);
+    if (parsed) {
+      setStageProgress(parsed);
+    }
+  });
 
   useEffect(() => {
     const timer = window.setInterval(() => setElapsedSeconds((seconds) => seconds + 1), 1000);
@@ -192,6 +291,10 @@ function InterviewExperience({
   const elapsed = formatElapsed(elapsedSeconds);
   const statusMessage = STATUS_COPY[state] ?? DEFAULT_STATUS_COPY;
   const difficultyMeta = DIFFICULTY_META[difficulty];
+  const displayTotalRounds = stageProgress?.total_rounds ?? totalRounds;
+  const displayCurrentRound = Math.min(displayTotalRounds, stageProgress?.current_round ?? 1);
+  const progressPercent = computeProgressPercent(stageProgress, totalRounds);
+  const progressStatusLabel = stageProgress ? STAGE_EVENT_LABELS[stageProgress.event] : 'Starting';
 
   return (
     <main className="interview-layout">
@@ -217,19 +320,95 @@ function InterviewExperience({
             </span>
             <span className="meta-pill">
               <Layers size={13} />
-              {totalRounds} {totalRounds === 1 ? 'round' : 'rounds'}
+              {displayTotalRounds} {displayTotalRounds === 1 ? 'round' : 'rounds'}
             </span>
+            {llmModel ? (
+              <span className="meta-pill">
+                <Cpu size={13} />
+                {llmModel}
+              </span>
+            ) : null}
+            {focusArea ? (
+              <span className="meta-pill meta-pill-emerald">
+                <Crosshair size={13} />
+                Drill: {focusArea.length > 42 ? `${focusArea.slice(0, 39)}…` : focusArea}
+              </span>
+            ) : null}
           </div>
         </div>
 
         <div className="interview-header-actions">
-          <CreditsHealth />
+          {admin ? <CreditsHealth /> : null}
           <div className="timer-pill">
             <TimerReset size={17} />
             {elapsed}
           </div>
         </div>
       </header>
+
+      <section className="stage-progress-card" aria-label="Interview round and stage progress">
+        <div className="stage-progress-header">
+          <div className="stage-progress-title-group">
+            <span className="stage-round-kicker">
+              Round {displayCurrentRound} of {displayTotalRounds}
+              {stageProgress?.round_title ? ` · ${stageProgress.round_title}` : ''}
+            </span>
+            <strong className="stage-current-name">
+              {stageProgress?.stage_title ?? 'Connecting to opening stage…'}
+            </strong>
+          </div>
+
+          <div className="stage-progress-meta">
+            {stageProgress?.stage_index && stageProgress?.total_stages_in_round ? (
+              <span className="meta-pill">
+                Stage {stageProgress.stage_index}/{stageProgress.total_stages_in_round}
+              </span>
+            ) : null}
+            <span
+              className={`stage-status-chip stage-status-${stageProgress?.status ?? 'active'}`}
+            >
+              {progressStatusLabel}
+            </span>
+          </div>
+        </div>
+
+        <div
+          className="stage-progress-track"
+          role="progressbar"
+          aria-valuenow={progressPercent}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-label={`Interview progress ${progressPercent}%`}
+        >
+          <span className="stage-progress-fill" style={{ width: `${progressPercent}%` }} />
+        </div>
+
+        {displayTotalRounds > 1 ? (
+          <div className="stage-round-dots" aria-hidden="true">
+            {Array.from({ length: displayTotalRounds }, (_, index) => {
+              const roundNum = index + 1;
+              const isComplete =
+                stageProgress?.status === 'completed' || roundNum < displayCurrentRound;
+              const isCurrent =
+                stageProgress?.status !== 'completed' && roundNum === displayCurrentRound;
+              return (
+                <span
+                  key={roundNum}
+                  className={`stage-round-pill ${
+                    isComplete
+                      ? 'stage-round-done'
+                      : isCurrent
+                        ? 'stage-round-current'
+                        : 'stage-round-upcoming'
+                  }`}
+                >
+                  R{roundNum}
+                </span>
+              );
+            })}
+          </div>
+        ) : null}
+      </section>
 
       <section className="interviewer-card" aria-live="polite">
         <div className={`avatar-orbit avatar-${state}`}>
@@ -256,7 +435,7 @@ function InterviewExperience({
           <strong>Private practice room</strong>
           <span>
             When the interview wraps up (or when you end the call), your scorecard is saved
-            automatically to your local SQLite history.
+            automatically to your interview history.
           </span>
         </div>
       </aside>
@@ -290,8 +469,16 @@ type PostInterviewScorecardProps = {
   totalRounds: number;
   previousBestScore: number | null;
   onPracticeAgain: () => void;
+  onDrillWeakestArea?: (target: WeakestDrillTarget) => void;
   onLeave: () => void;
 };
+
+function formatTurnTime(iso: string): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+}
 
 function PostInterviewScorecard({
   runId,
@@ -301,11 +488,13 @@ function PostInterviewScorecard({
   totalRounds,
   previousBestScore,
   onPracticeAgain,
+  onDrillWeakestArea,
   onLeave,
 }: PostInterviewScorecardProps) {
   const [run, setRun] = useState<InterviewRunRecord | null>(null);
   const [polling, setPolling] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [transcriptOpen, setTranscriptOpen] = useState(false);
   const attemptsRef = useRef(0);
 
   const fetchRunOnce = useCallback(async (): Promise<boolean> => {
@@ -365,6 +554,8 @@ function PostInterviewScorecard({
 
   const scorecard = run?.scorecard ?? null;
   const difficultyMeta = DIFFICULTY_META[difficulty];
+  const weakestTarget = getWeakestDrillTarget(scorecard);
+  const verbatimTurns = run?.transcript ?? [];
 
   const overallScore = scorecard ? clampScore(scorecard.overall_score) : null;
   const readinessScore = scorecard ? clampScore(scorecard.readiness_score) : null;
@@ -452,6 +643,46 @@ function PostInterviewScorecard({
               </div>
             ) : null}
 
+            {scorecard.category_scores ? (
+              <div className="category-scores-card">
+                <div className="card-heading">
+                  <div className="card-heading-title">
+                    <Layers size={16} />
+                    <span>Category Sub-Scores</span>
+                  </div>
+                  <small className="muted-caption">0–100 rubric breakdown</small>
+                </div>
+
+                <div className="category-bars-grid">
+                  {CATEGORY_SCORE_META.map((meta) => {
+                    const raw = scorecard.category_scores?.[meta.key];
+                    const score = typeof raw === 'number' ? clampScore(raw) : 0;
+                    const isLowest = weakestTarget?.categoryKey === meta.key;
+                    return (
+                      <div
+                        key={meta.key}
+                        className={`category-bar-row ${isLowest ? 'category-bar-weakest' : ''}`}
+                      >
+                        <div className="category-bar-header">
+                          <span>
+                            {meta.label}
+                            {isLowest ? <em className="weakest-tag">Weakest</em> : null}
+                          </span>
+                          <strong className={`score-text-${scoreTone(score)}`}>{score}/100</strong>
+                        </div>
+                        <div className="score-progress-track">
+                          <span
+                            className={`score-progress-fill fill-${scoreTone(score)}`}
+                            style={{ width: `${score}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
             <div className="scorecard-feedback-grid">
               <div className="feedback-panel feedback-strengths">
                 <h3>
@@ -508,6 +739,52 @@ function PostInterviewScorecard({
                 <p>{run.transcript_summary}</p>
               </div>
             ) : null}
+
+            <div className="transcript-viewer-card">
+              <button
+                type="button"
+                className="transcript-viewer-toggle"
+                onClick={() => setTranscriptOpen((open) => !open)}
+                aria-expanded={transcriptOpen}
+              >
+                <span className="transcript-viewer-title">
+                  <MessageSquareText size={16} />
+                  <span>Verbatim Transcript</span>
+                  <span className="meta-pill">
+                    {verbatimTurns.length} {verbatimTurns.length === 1 ? 'turn' : 'turns'}
+                  </span>
+                </span>
+                {transcriptOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+              </button>
+
+              {transcriptOpen ? (
+                verbatimTurns.length > 0 ? (
+                  <ol className="transcript-turns-list">
+                    {verbatimTurns.map((turn, idx) => (
+                      <li
+                        key={`${idx}-${turn.role}-${turn.timestamp}`}
+                        className={`transcript-turn transcript-turn-${turn.role}`}
+                      >
+                        <div className="transcript-turn-meta">
+                          <strong>{turn.role === 'user' ? 'You' : 'Interviewer'}</strong>
+                          {turn.stage_title ? (
+                            <span>
+                              Round {turn.round_index} · {turn.stage_title}
+                            </span>
+                          ) : null}
+                          {turn.timestamp ? <span>{formatTurnTime(turn.timestamp)}</span> : null}
+                        </div>
+                        <p>{turn.text}</p>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="transcript-empty-note">
+                    No verbatim turn-by-turn transcript was captured for this session.
+                  </p>
+                )
+              ) : null}
+            </div>
           </>
         ) : (
           <div className="scorecard-waiting">
@@ -517,7 +794,7 @@ function PostInterviewScorecard({
                 <h3>Finalizing your interview scorecard…</h3>
                 <p>
                   Waiting for the interviewer agent to grade your responses and write the scorecard
-                  to SQLite.
+                  to your account.
                 </p>
               </>
             ) : (
@@ -542,7 +819,21 @@ function PostInterviewScorecard({
         )}
 
         <div className="scorecard-actions">
-          <button type="button" className="primary-button" onClick={onPracticeAgain}>
+          {weakestTarget && onDrillWeakestArea ? (
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => onDrillWeakestArea(weakestTarget)}
+            >
+              <Crosshair size={17} />
+              <span>Drill Weakest Area: {weakestTarget.label}</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className={weakestTarget && onDrillWeakestArea ? 'secondary-button' : 'primary-button'}
+            onClick={onPracticeAgain}
+          >
             <RotateCcw size={17} />
             <span>Practice Again</span>
           </button>
